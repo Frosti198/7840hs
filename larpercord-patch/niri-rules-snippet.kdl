@@ -1,0 +1,7 @@
+// larperCord (native Zig/SDL3 Discord client)
+window-rule {
+    match app-id=r#"^dev\.larpercord$"#
+    background-effect {
+        blur false
+    }
+}

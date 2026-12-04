@@ -1,0 +1,26 @@
+# Build artifacts
+*.o
+*.a
+__pycache__/
+*.pyc
+dist/
+
+# Compiled binaries
+asm-bt-guardian/noctalia-bt-guardian
+asm-clip/asm-clip
+asm-fetch/asm-fetch
+asm-fetch/bench_fetch
+asm-noctalia-msg/noctalia-msg
+asm-noctalia-msg/bench_ipc
+asm-rust-c-bench/bench_runner
+ds4-clone-pro/ds4-clone-tune
+ft9201-driver/ft9201-ctl
+ft9201-driver/test_driver
+
+# Third-party / proprietary fetched blobs & out-of-tree libfprint build
+ft9201-driver/libfprint-patch/blobs/
+ft9201-driver/libfprint-patch/libfprint/
+ft9201-driver/libfprint-patch/src/ft9201_fw.h
+*.dll
+*.cab
+*.deb

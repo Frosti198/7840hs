@@ -1,0 +1,80 @@
+{
+  "title": "Wi-Fi и DNS",
+  "status_loading": "Проверка сети…",
+  "status_offline": "Нет подключения",
+  "status_switching": "Применение DNS…",
+  "status_no_nmcli": "nmcli не найден",
+  "err_no_nmcli": "Требуется утилита nmcli (NetworkManager).",
+  "err_no_connection": "Нет активного сетевого подключения",
+  "err_switch_failed": "Ошибка смены DNS: {msg}",
+  "notify_dns_changed": "DNS переключён на {label}",
+  "notify_pwd_copied": "Пароль Wi-Fi скопирован в буфер",
+  "notify_dns_copied": "Сводка DNS скопирована в буфер",
+  "notify_no_pwd": "Сохранённый пароль не найден",
+  "notify_open_net": "Открытая сеть без пароля",
+  "section_wifi": "Подключение и Wi-Fi",
+  "section_dns": "Подробности DNS",
+  "section_switch": "Быстрая смена DNS",
+  "section_lookup": "Проверка резолва (dig)",
+  "lbl_network": "Сеть",
+  "lbl_interface": "Интерфейс",
+  "lbl_signal": "Сигнал",
+  "lbl_security": "Защита",
+  "lbl_ip": "IPv4 / Шлюз",
+  "lbl_password": "Пароль",
+  "lbl_active_dns": "Текущий DNS",
+  "lbl_profile_dns": "Профиль DNS",
+  "lbl_fallback_dns": "Fallback DNS",
+  "lbl_dot": "DNS-over-TLS",
+  "lbl_dnssec": "DNSSEC",
+  "lbl_scopes": "Scopes",
+  "lbl_search": "Search-домены",
+  "mode_isp": "Auto (провайдер / DHCP)",
+  "mode_custom": "Вручную ({ip})",
+  "none": "—",
+  "btn_show": "Показать",
+  "btn_hide": "Скрыть",
+  "btn_copy": "Копировать",
+  "btn_qr": "QR-код",
+  "btn_qr_hide": "Скрыть QR",
+  "btn_refresh": "Обновить",
+  "btn_network_tab": "Сеть Noctalia",
+  "btn_test": "Проверить",
+  "qr_caption": "Сканируйте для подключения к {ssid}",
+  "lookup_placeholder": "Домен (например google.com)",
+  "lookup_busy": "Запрос DNS…",
+  "lookup_failed": "Домен не разрешился или таймаут",
+  "lookup_result_via": "Сервер: {server}",
+  "tooltip_conn": "Подключение",
+  "tooltip_signal": "Сигнал",
+  "tooltip_ip": "IPv4",
+  "tooltip_gateway": "Шлюз",
+  "tooltip_dns": "DNS",
+  "tooltip_mode": "Режим DNS",
+  "tooltip_hints_k": "Управление",
+  "tooltip_hints_v": "ЛКМ — пароль и DNS · ПКМ — настройки сети",
+  "settings": {
+    "poll_seconds": {
+      "label": "Интервал опроса (сек)",
+      "description": "Как часто обновлять статус сети и DNS"
+    },
+    "dns_lookup_default": {
+      "label": "Домен проверки по умолчанию",
+      "description": "Подставляется в поле проверки DNS"
+    },
+    "custom_1": {
+      "label": "Свой DNS #1",
+      "description": "Формат: Имя = 1.2.3.4 5.6.7.8"
+    },
+    "custom_2": {
+      "label": "Свой DNS #2"
+    },
+    "custom_3": {
+      "label": "Свой DNS #3"
+    },
+    "show_text": {
+      "label": "Показывать имя сети в баре",
+      "description": "Отображать SSID или название подключения рядом с иконкой"
+    }
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "title": "Wi-Fi & DNS",
+  "status_loading": "Checking network…",
+  "status_offline": "Disconnected",
+  "status_switching": "Applying DNS…",
+  "status_no_nmcli": "nmcli not found",
+  "err_no_nmcli": "NetworkManager CLI (nmcli) is required.",
+  "err_no_connection": "No active network connection",
+  "err_switch_failed": "Failed to change DNS: {msg}",
+  "notify_dns_changed": "DNS updated to {label}",
+  "notify_pwd_copied": "Wi-Fi password copied to clipboard",
+  "notify_dns_copied": "DNS summary copied to clipboard",
+  "notify_no_pwd": "No saved password for this network",
+  "notify_open_net": "Open network — no password",
+  "section_wifi": "Connection & Wi-Fi",
+  "section_dns": "DNS Details",
+  "section_switch": "Quick DNS Switch",
+  "section_lookup": "DNS Lookup Test",
+  "lbl_network": "Network",
+  "lbl_interface": "Interface",
+  "lbl_signal": "Signal",
+  "lbl_security": "Security",
+  "lbl_ip": "IPv4 / Gateway",
+  "lbl_password": "Password",
+  "lbl_active_dns": "Active DNS",
+  "lbl_profile_dns": "Profile Mode",
+  "lbl_fallback_dns": "Fallback DNS",
+  "lbl_dot": "DNS-over-TLS",
+  "lbl_dnssec": "DNSSEC",
+  "lbl_scopes": "Scopes",
+  "lbl_search": "Search Domain",
+  "mode_isp": "Auto (ISP / DHCP)",
+  "mode_custom": "Custom ({ip})",
+  "none": "—",
+  "btn_show": "Show",
+  "btn_hide": "Hide",
+  "btn_copy": "Copy",
+  "btn_qr": "QR",
+  "btn_qr_hide": "Hide QR",
+  "btn_refresh": "Refresh",
+  "btn_network_tab": "Network settings",
+  "btn_test": "Check",
+  "qr_caption": "Scan to connect to {ssid}",
+  "lookup_placeholder": "Domain (e.g. google.com)",
+  "lookup_busy": "Resolving…",
+  "lookup_failed": "Lookup failed or empty",
+  "lookup_result_via": "Server: {server}",
+  "tooltip_conn": "Connection",
+  "tooltip_signal": "Signal",
+  "tooltip_ip": "IPv4",
+  "tooltip_gateway": "Gateway",
+  "tooltip_dns": "DNS",
+  "tooltip_mode": "DNS Mode",
+  "tooltip_hints_k": "Controls",
+  "tooltip_hints_v": "LMB: password & DNS · RMB: network settings",
+  "settings": {
+    "poll_seconds": {
+      "label": "Poll interval (sec)",
+      "description": "How often active network and DNS status are refreshed"
+    },
+    "dns_lookup_default": {
+      "label": "Default lookup domain",
+      "description": "Initial domain name in the DNS lookup tester"
+    },
+    "custom_1": {
+      "label": "Custom DNS #1",
+      "description": "Format: Name = 1.2.3.4 5.6.7.8"
+    },
+    "custom_2": {
+      "label": "Custom DNS #2"
+    },
+    "custom_3": {
+      "label": "Custom DNS #3"
+    },
+    "show_text": {
+      "label": "Show network name on bar",
+      "description": "Display active SSID or connection name next to the bar icon"
+    }
+  }
+}

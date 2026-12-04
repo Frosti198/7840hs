@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Noctalia Bluetooth Guardian (KDE DeviceMonitor parity without competing Agent1).
+
+Maintains adapter readiness (rfkill unblock, Powered/Pairable, BR/EDR connectable),
+snapshots connected devices before sleep and reconnects only those on resume,
+and restarts Noctalia if bluetoothd restarts after Noctalia launched so the
+native /org/noctalia/BluetoothAgent stays registered.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+import dbus
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [noctalia-bt-guardian] %(levelname)s: %(message)s",
+)
+log = logging.getLogger("noctalia-bt-guardian")
+
+BLUEZ_SERVICE = "org.bluez"
+ADAPTER_IFACE = "org.bluez.Adapter1"
+DEVICE_IFACE = "org.bluez.Device1"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+OBJMGR_IFACE = "org.freedesktop.DBus.ObjectManager"
+LOGIN1_SERVICE = "org.freedesktop.login1"
+LOGIN1_PATH = "/org/freedesktop/login1"
+LOGIN1_MGR_IFACE = "org.freedesktop.login1.Manager"
+
+
+def get_proc_starttime(proc_name: str) -> int | None:
+    """Return the earliest /proc/<pid>/stat starttime (field 22) for comm == proc_name."""
+    starts: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8").strip()
+            if comm != proc_name:
+                continue
+            stat_text = (entry / "stat").read_text(encoding="utf-8")
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            rest = stat_text[rparen + 2 :].split()
+            # Field 1 is pid, field 2 is (comm), rest[0] is field 3 (state),
+            # so field 22 (starttime) is index 19 in rest.
+            starts.append(int(rest[19]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return min(starts) if starts else None
+
+
+class BluetoothGuardian:
+    """Monitors BlueZ and logind sleep events for Noctalia."""
+
+    def __init__(self, bus: dbus.SystemBus) -> None:
+        self.bus = bus
+        self.sleep_connected_snapshot: list[str] = []
+        self._last_synced_bt_start: int | None = None
+        self._resume_source_id: int | None = None
+        self._bluez_source_id: int | None = None
+
+        self.bus.add_signal_receiver(
+            self._on_name_owner_changed,
+            signal_name="NameOwnerChanged",
+            dbus_interface="org.freedesktop.DBus",
+            bus_name="org.freedesktop.DBus",
+            arg0=BLUEZ_SERVICE,
+        )
+        self.bus.add_signal_receiver(
+            self._on_prepare_for_sleep,
+            signal_name="PrepareForSleep",
+            dbus_interface=LOGIN1_MGR_IFACE,
+            bus_name=LOGIN1_SERVICE,
+            path=LOGIN1_PATH,
+        )
+
+    def _get_managed_objects(self) -> dict:
+        try:
+            obj = self.bus.get_object(BLUEZ_SERVICE, "/")
+            mgr = dbus.Interface(obj, OBJMGR_IFACE)
+            return mgr.GetManagedObjects()
+        except dbus.DBusException as exc:
+            log.warning("Failed to query BlueZ ObjectManager: %s", exc)
+            return {}
+
+    def _unblock_rfkill(self) -> None:
+        rfkill = shutil.which("rfkill")
+        if not rfkill:
+            return
+        try:
+            res = subprocess.run(
+                [rfkill, "list", "bluetooth"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if "Soft blocked: yes" in res.stdout:
+                log.info("Bluetooth is soft-blocked in rfkill; unblocking")
+                subprocess.run(
+                    [rfkill, "unblock", "bluetooth"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("rfkill check failed: %s", exc)
+
+    def ensure_adapter_ready(self) -> None:
+        """Unblock rfkill and enforce Powered=True, Pairable=True, and connectable."""
+        self._unblock_rfkill()
+        objects = self._get_managed_objects()
+        for path, ifaces in objects.items():
+            adapter_props = ifaces.get(ADAPTER_IFACE)
+            if adapter_props is None:
+                continue
+
+            hci_name = Path(str(path)).name
+            proxy = self.bus.get_object(BLUEZ_SERVICE, path)
+            props = dbus.Interface(proxy, PROPS_IFACE)
+
+            for prop_name in ("Powered", "Pairable"):
+                if not bool(adapter_props.get(prop_name, False)):
+                    try:
+                        log.info("Setting %s %s = True", hci_name, prop_name)
+                        props.Set(ADAPTER_IFACE, prop_name, dbus.Boolean(True))
+                    except dbus.DBusException as exc:
+                        log.warning("Failed setting %s %s: %s", hci_name, prop_name, exc)
+
+            if shutil.which("btmgmt"):
+                try:
+                    info = subprocess.run(
+                        ["btmgmt", "-i", hci_name, "info"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                    if info.returncode == 0 and "connectable" not in info.stdout.split("current settings:", 1)[-1].splitlines()[0].split():
+                        res = subprocess.run(
+                            ["btmgmt", "-i", hci_name, "connectable", "on"],
+                            capture_output=True,
+                            text=True,
+                            timeout=3,
+                            check=False,
+                        )
+                        if res.returncode == 0 and "failed" not in (res.stdout + res.stderr).lower():
+                            log.info("Enabled BR/EDR connectable (Page Scan) on %s", hci_name)
+                        else:
+                            log.debug(
+                                "btmgmt connectable on %s skipped (requires root): %s",
+                                hci_name,
+                                (res.stdout + res.stderr).strip(),
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("btmgmt check on %s skipped: %s", hci_name, exc)
+
+    def snapshot_connected_devices(self) -> None:
+        """Record currently connected BlueZ devices before system suspend."""
+        objects = self._get_managed_objects()
+        connected: list[str] = []
+        for path, ifaces in objects.items():
+            dev = ifaces.get(DEVICE_IFACE)
+            if dev is not None and bool(dev.get("Connected", False)):
+                connected.append(str(path))
+        self.sleep_connected_snapshot = connected
+        log.info("Pre-sleep connected device snapshot: %s", connected)
+
+    def reconnect_devices_sequentially(self, device_paths: list[str]) -> None:
+        """Reconnect only devices that were connected prior to suspend."""
+        if not device_paths:
+            return
+        objects = self._get_managed_objects()
+        for path in device_paths:
+            ifaces = objects.get(path)
+            if not ifaces or DEVICE_IFACE not in ifaces:
+                continue
+            dev_props = ifaces[DEVICE_IFACE]
+            if bool(dev_props.get("Connected", False)):
+                continue
+            if not bool(dev_props.get("Paired", False)):
+                continue
+            alias = str(dev_props.get("Alias", path))
+            try:
+                log.info("Reconnecting previously active device %s (%s)", alias, path)
+                dev = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, path), DEVICE_IFACE)
+                dev.Connect(timeout=12)
+            except dbus.DBusException as exc:
+                log.warning("Reconnect failed for %s (%s): %s", alias, path, exc)
+
+    def ensure_noctalia_agent_synced(self) -> None:
+        """Restart Noctalia if bluetoothd started after Noctalia (re-registers Agent1)."""
+        bt_start = get_proc_starttime("bluetoothd")
+        noc_start = get_proc_starttime("noctalia")
+        if bt_start is None or noc_start is None:
+            return
+        if self._last_synced_bt_start == bt_start:
+            return
+        if bt_start > noc_start:
+            log.info(
+                "bluetoothd (starttime=%d) restarted after noctalia (starttime=%d); restarting noctalia to re-register /org/noctalia/BluetoothAgent",
+                bt_start,
+                noc_start,
+            )
+            self._last_synced_bt_start = bt_start
+            subprocess.run(["pkill", "-TERM", "-x", "noctalia"], check=False)
+            GLib.timeout_add(600, self._spawn_noctalia_if_stopped)
+
+    def _spawn_noctalia_if_stopped(self) -> bool:
+        if get_proc_starttime("noctalia") is None:
+            if shutil.which("niri"):
+                subprocess.run(["niri", "msg", "action", "spawn", "--", "noctalia"], check=False)
+            else:
+                subprocess.Popen(["noctalia"], start_new_session=True)
+            log.info("Spawned noctalia after bluetoothd restart")
+        return False
+
+    def _on_name_owner_changed(self, _name: str, _old_owner: str, new_owner: str) -> None:
+        if not new_owner:
+            return
+        log.info("org.bluez owner changed to %s; scheduling recovery", new_owner)
+        if self._bluez_source_id is not None:
+            GLib.source_remove(self._bluez_source_id)
+        self._bluez_source_id = GLib.timeout_add(1000, self._handle_bluez_ready)
+
+    def _handle_bluez_ready(self) -> bool:
+        self._bluez_source_id = None
+        self.ensure_adapter_ready()
+        self.ensure_noctalia_agent_synced()
+        return False
+
+    def _on_prepare_for_sleep(self, active: bool) -> None:
+        if active:
+            self.snapshot_connected_devices()
+            return
+        log.info("System resumed from sleep; scheduling 1.5s KDE-style restore")
+        if self._resume_source_id is not None:
+            GLib.source_remove(self._resume_source_id)
+        self._resume_source_id = GLib.timeout_add(1500, self._handle_resume)
+
+    def _handle_resume(self) -> bool:
+        self._resume_source_id = None
+        self.ensure_adapter_ready()
+        self.ensure_noctalia_agent_synced()
+        snapshot = list(self.sleep_connected_snapshot)
+        self.sleep_connected_snapshot = []
+        self.reconnect_devices_sequentially(snapshot)
+        return False
+
+
+def main() -> int:
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    guardian = BluetoothGuardian(bus)
+
+    GLib.idle_add(lambda: (guardian.ensure_adapter_ready(), guardian.ensure_noctalia_agent_synced(), False)[-1])
+
+    loop = GLib.MainLoop()
+
+    def _stop(*_args: object) -> None:
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    log.info("noctalia-bt-guardian started")
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

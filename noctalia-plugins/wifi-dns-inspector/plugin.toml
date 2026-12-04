@@ -1,0 +1,75 @@
+id = "erolox/wifi-dns-inspector"
+name = "Wi-Fi & DNS Inspector"
+version = "1.0.0"
+plugin_api = 43
+author = "erolox"
+license = "MIT"
+dependencies = ["nmcli", "ip", "resolvectl", "qrencode", "dig", "nslookup"]
+tags = ["network", "wifi", "dns", "bar", "panel", "service", "utility"]
+icon = "wifi"
+description = "Inspect active Wi-Fi credentials, QR code, and full DNS state; switch DNS presets without dropping Wi-Fi."
+
+[[setting]]
+key = "poll_seconds"
+type = "int"
+label_key = "settings.poll_seconds.label"
+description_key = "settings.poll_seconds.description"
+default = 10
+min = 2
+max = 120
+
+[[setting]]
+key = "dns_lookup_default"
+type = "string"
+label_key = "settings.dns_lookup_default.label"
+description_key = "settings.dns_lookup_default.description"
+default = "google.com"
+
+[[setting]]
+key = "custom_1"
+type = "string"
+label_key = "settings.custom_1.label"
+description_key = "settings.custom.description"
+default = ""
+
+[[setting]]
+key = "custom_2"
+type = "string"
+label_key = "settings.custom_2.label"
+description_key = "settings.custom.description"
+default = ""
+
+[[setting]]
+key = "custom_3"
+type = "string"
+label_key = "settings.custom_3.label"
+description_key = "settings.custom.description"
+default = ""
+
+[[service]]
+id = "service"
+entry = "service.luau"
+
+[[widget]]
+id = "widget"
+entry = "widget.luau"
+
+  [widget.actions]
+  left = "panel-toggle erolox/wifi-dns-inspector:panel"
+  right = "panel-toggle control-center network"
+
+  [[widget.setting]]
+  key = "show_text"
+  type = "bool"
+  label_key = "settings.show_text.label"
+  description_key = "settings.show_text.description"
+  default = false
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 430
+height = 640
+placement = "attached"
+position = "auto"
+open_near_click = true

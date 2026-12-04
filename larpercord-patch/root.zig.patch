@@ -1,0 +1,32 @@
+diff --git a/src/ui/root.zig b/src/ui/root.zig
+index 2e7f823..0b3ae11 100644
+--- a/src/ui/root.zig
++++ b/src/ui/root.zig
+@@ -104,6 +104,7 @@ fn hidden(ctx: *d.Ctx, name: []const u8) bool {
+     const s = &ctx.st.settings;
+     if (!s.show_member_list and std.mem.eql(u8, name, "member-list")) return true;
+     if (!s.show_status_bar and std.mem.eql(u8, name, "status-bar")) return true;
++    if (ctx.st.friends and ctx.st.tabs.items.len == 0 and std.mem.eql(u8, name, "tabs")) return true;
+     return false;
+ }
+ 
+@@ -137,7 +138,7 @@ pub fn frame(ctx: *d.Ctx, placed: *std.ArrayList(layout.Placed), previews: []con
+             }
+         };
+         // O que o usuário desligou sai do layout (a conversa ocupa o espaço).
+-        var hides: [2][]const u8 = undefined;
++        var hides: [3][]const u8 = undefined;
+         var n_hides: usize = 0;
+         if (!ctx.st.settings.show_member_list) {
+             hides[n_hides] = "member-list";
+@@ -147,6 +148,10 @@ pub fn frame(ctx: *d.Ctx, placed: *std.ArrayList(layout.Placed), previews: []con
+             hides[n_hides] = "status-bar";
+             n_hides += 1;
+         }
++        if (ctx.st.friends and ctx.st.tabs.items.len == 0) {
++            hides[n_hides] = "tabs";
++            n_hides += 1;
++        }
+         // Painel de plugin aberto: o tema inteiro cabe no que sobra da janela.
+         const bounds = search.reserve(plugin_panel.reserve(ctx.win));
+         // Largura dos painéis: a da pessoa, com a conversa sempre usável.
