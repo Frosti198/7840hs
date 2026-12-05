@@ -2,11 +2,7 @@
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
-if [ -d "${BASE_DIR}/upstream/omgrant-ft9201" ]; then
-    OMGRANT_DIR="${BASE_DIR}/upstream/omgrant-ft9201"
-else
-    OMGRANT_DIR="${BASE_DIR}/libfprint-patch"
-fi
+OMGRANT_DIR="${BASE_DIR}/upstream/omgrant-ft9201"
 LIB_SO="${OMGRANT_DIR}/libfprint/build/libfprint/libfprint-2.so.2.0.0"
 ENGINE_DLL="${OMGRANT_DIR}/blobs/ftWbioEngineAdapter.dll"
 DEST_LIB_DIR="/usr/local/lib/ft9201"
@@ -14,11 +10,13 @@ DROPIN="/etc/systemd/system/fprintd.service.d/ft9201.conf"
 UDEV_RULE="/etc/udev/rules.d/60-ft9201.rules"
 PAM_SUDO="/etc/pam.d/sudo"
 PAM_SUDO_BAK="/etc/pam.d/sudo.bak-before-ft9201"
+PAM_DUAL_SO="${BASE_DIR}/pam_ft_dual.so"
+PAM_DUAL_DEST="/usr/lib/security/pam_ft_dual.so"
 
 if [ "${1:-}" = "--uninstall" ]; then
     [ "$(id -u)" -eq 0 ] || { echo "Run with sudo"; exit 1; }
     rm -rf "${DEST_LIB_DIR}"
-    rm -f "${DROPIN}" /usr/lib/libfprint-2/ftWbioEngineAdapter.dll "${UDEV_RULE}" /usr/local/bin/ft9201-ctl
+    rm -f "${DROPIN}" /usr/lib/libfprint-2/ftWbioEngineAdapter.dll "${UDEV_RULE}" /usr/local/bin/ft9201-ctl "${PAM_DUAL_DEST}"
     if [ -f "${PAM_SUDO_BAK}" ]; then
         cp -a "${PAM_SUDO_BAK}" "${PAM_SUDO}"
     fi
@@ -62,15 +60,21 @@ EOF
 systemctl daemon-reload
 systemctl restart fprintd
 
-echo "==> Configuring PAM for sudo (keeping password fallback)"
+echo "==> Installing dual-auth PAM module (${PAM_DUAL_DEST})"
+[ -f "${PAM_DUAL_SO}" ] || { echo "Missing ${PAM_DUAL_SO}; run make first"; exit 1; }
+install -Dm755 "${PAM_DUAL_SO}" "${PAM_DUAL_DEST}"
+
+echo "==> Configuring PAM for sudo (simultaneous password + fingerprint)"
 if [ ! -f "${PAM_SUDO_BAK}" ]; then
     cp -a "${PAM_SUDO}" "${PAM_SUDO_BAK}"
 fi
-if ! grep -q "pam_fprintd.so" "${PAM_SUDO}"; then
+if grep -q "pam_fprintd.so" "${PAM_SUDO}"; then
+    sed -i 's/pam_fprintd\.so/pam_ft_dual.so/g' "${PAM_SUDO}"
+elif ! grep -q "pam_ft_dual.so" "${PAM_SUDO}"; then
     awk '
         BEGIN { inserted = 0 }
         /^auth/ && !inserted {
-            print "auth\t\tsufficient\tpam_fprintd.so"
+            print "auth\t\tsufficient\tpam_ft_dual.so"
             inserted = 1
         }
         { print }

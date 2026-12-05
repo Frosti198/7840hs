@@ -15,7 +15,9 @@ asm-noctalia-msg/bench_ipc
 asm-rust-c-bench/bench_runner
 ds4-clone-pro/ds4-clone-tune
 ft9201-driver/ft9201-ctl
+ft9201-driver/pam_ft_dual.so
 ft9201-driver/test_driver
+ft9201-driver/test_pam_dual
 
 # Third-party / proprietary fetched blobs & out-of-tree libfprint build
 ft9201-driver/libfprint-patch/blobs/

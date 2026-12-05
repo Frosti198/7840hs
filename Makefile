@@ -33,6 +33,7 @@ test: all
 	@test -x ./ds4-clone-pro/ds4-clone-tune
 	@test -x ./asm-rust-c-bench/bench_runner
 	@test -x ./ft9201-driver/ft9201-ctl
+	@test -f ./ft9201-driver/pam_ft_dual.so
 	@echo "ALL MONOREPO BUILD & SMOKE CHECKS PASSED"
 
 bundle:
