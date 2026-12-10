@@ -1,0 +1,18 @@
+# Mesa upstream clone & isolated builds
+mesa/
+build-vanilla/
+build-patched/
+install-vanilla/
+install-patched/
+results/
+
+# Linux Kbuild artifacts
+kernel-driver/*.o
+kernel-driver/*.ko
+kernel-driver/*.mod
+kernel-driver/*.mod.c
+kernel-driver/*.cmd
+kernel-driver/.*.cmd
+kernel-driver/.*.o
+kernel-driver/Module.symvers
+kernel-driver/modules.order

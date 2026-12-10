@@ -1,0 +1,288 @@
+diff --git a/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c b/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c
+index d752995..064b563 100644
+--- a/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c
++++ b/src/amd/common/nir/ac_nir_meta_cs_clear_copy_buffer.c
+@@ -433,7 +433,10 @@ ac_create_clear_copy_buffer_cs(const ac_cs_clear_copy_buffer_options *const opti
+          nir_push_else(&b, if_last_thread);
+       }
+ 
+-      store_buffer(&b, key, value, dst_buf, offset, ACCESS_RESTRICT);
++      const enum gl_access_qualifier store_access =
++         ACCESS_RESTRICT |
++         ((options->info->gfx_level == GFX11 && !options->info->has_dedicated_vram) ? ACCESS_NON_TEMPORAL : 0);
++      store_buffer(&b, key, value, dst_buf, offset, store_access);
+ 
+       if (if_last_thread)
+          nir_pop_if(&b, if_last_thread);
+diff --git a/src/amd/compiler/aco_scheduler_ilp.cpp b/src/amd/compiler/aco_scheduler_ilp.cpp
+index bfd871b..b6ca4f7 100644
+--- a/src/amd/compiler/aco_scheduler_ilp.cpp
++++ b/src/amd/compiler/aco_scheduler_ilp.cpp
+@@ -25,8 +25,8 @@
+ namespace aco {
+ namespace {
+ 
+-constexpr unsigned num_nodes = 32;
+-using mask_t = uint32_t;
++constexpr unsigned num_nodes = 64;
++using mask_t = uint64_t;
+ static_assert(std::numeric_limits<mask_t>::digits >= num_nodes);
+ 
+ struct VOPDInfo {
+@@ -546,7 +546,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
+    entry.wait_cycles = 0;
+    entry.num_dependents = 0;
+    entry.write_for_read_mask = 0;
+-   const mask_t mask = BITFIELD_BIT(idx);
++   const mask_t mask = BITFIELD64_BIT(idx);
+    bool reorder = can_reorder(instr);
+    ctx.active_mask |= mask;
+ 
+@@ -576,7 +576,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
+          if (direct_dependency != UINT8_MAX) {
+             /* A previous dependency is still part of the DAG. */
+             ctx.nodes[direct_dependency].write_for_read_mask |= mask;
+-            entry.dependency_mask |= BITFIELD_BIT(direct_dependency);
++            entry.dependency_mask |= BITFIELD64_BIT(direct_dependency);
+          } else {
+             entry.wait_cycles = MAX2(entry.wait_cycles, get_register_latency(ctx, reg + i));
+          }
+@@ -587,7 +587,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
+    if (needs_exec_mask(instr)) {
+       for (unsigned reg = exec_lo; reg <= exec_hi; reg++) {
+          if (ctx.regs.direct_dependency[reg] != UINT8_MAX) {
+-            entry.dependency_mask |= BITFIELD_BIT(ctx.regs.direct_dependency[reg]);
++            entry.dependency_mask |= BITFIELD64_BIT(ctx.regs.direct_dependency[reg]);
+             ctx.nodes[ctx.regs.direct_dependency[reg]].write_for_read_mask |= mask;
+          }
+          ctx.regs.read_mask[reg] |= mask;
+@@ -596,7 +596,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
+    if (ctx.program->gfx_level < GFX10 && instr->isScratch()) {
+       for (unsigned reg = flat_scr_lo; reg <= flat_scr_hi; reg++) {
+          if (ctx.regs.direct_dependency[reg] != UINT8_MAX) {
+-            entry.dependency_mask |= BITFIELD_BIT(ctx.regs.direct_dependency[reg]);
++            entry.dependency_mask |= BITFIELD64_BIT(ctx.regs.direct_dependency[reg]);
+             ctx.nodes[ctx.regs.direct_dependency[reg]].write_for_read_mask |= mask;
+          }
+          ctx.regs.read_mask[reg] |= mask;
+@@ -649,7 +649,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
+    } else {
+       /* Preserve implicit effects of fully ordered instructions, e.g. calls. */
+       if (ctx.ordering_dependency != UINT8_MAX)
+-         entry.dependency_mask |= BITFIELD_BIT(ctx.ordering_dependency);
++         entry.dependency_mask |= BITFIELD64_BIT(ctx.ordering_dependency);
+       if (ctx.last_non_reorderable != UINT8_MAX)
+          ctx.potential_partial_clause = false;
+    }
+@@ -658,11 +658,11 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
+    entry.dependency_mask &= ~mask;
+ 
+    /* Existing dependency masks already include transitive dependencies. */
+-   u_foreach_bit (i, entry.dependency_mask)
++   u_foreach_bit64 (i, entry.dependency_mask)
+       entry.dependency_mask |= ctx.nodes[i].dependency_mask;
+    if (!ctx.is_vopd) {
+       /* Dependents cannot be removed before their prerequisites, so no decrement is needed. */
+-      u_foreach_bit (i, entry.dependency_mask)
++      u_foreach_bit64 (i, entry.dependency_mask)
+          ctx.nodes[i].num_dependents++;
+    }
+ }
+@@ -670,7 +670,7 @@ add_entry(SchedILPContext& ctx, Instruction* const instr, const uint32_t idx)
+ void
+ remove_entry(SchedILPContext& ctx, const Instruction* const instr, const uint32_t idx)
+ {
+-   const mask_t mask = ~BITFIELD_BIT(idx);
++   const mask_t mask = ~BITFIELD64_BIT(idx);
+    ctx.active_mask &= mask;
+    if (ctx.ordering_dependency == idx)
+       ctx.ordering_dependency = UINT8_MAX;
+@@ -730,7 +730,7 @@ remove_entry(SchedILPContext& ctx, const Instruction* const instr, const uint32_
+    for (unsigned i = 0; i < num_nodes; i++) {
+       ctx.nodes[i].dependency_mask &= mask;
+       ctx.nodes[i].wait_cycles -= stall;
+-      if (ctx.nodes[idx].write_for_read_mask & BITFIELD_BIT(i) && !ctx.is_vopd) {
++      if (ctx.nodes[idx].write_for_read_mask & BITFIELD64_BIT(i) && !ctx.is_vopd) {
+          ctx.nodes[i].wait_cycles = MAX2(ctx.nodes[i].wait_cycles, latency);
+       }
+    }
+@@ -756,7 +756,7 @@ collect_clause_dependencies(const SchedILPContext& ctx, const uint8_t next, mask
+ {
+    const InstrInfo& entry = ctx.nodes[next];
+    mask_t dependencies = entry.dependency_mask;
+-   clause_mask |= BITFIELD_BIT(next);
++   clause_mask |= BITFIELD64_BIT(next);
+ 
+    /* If we dependent on the clause, don't add our dependencies. */
+    if (dependencies & clause_mask)
+@@ -798,7 +798,7 @@ select_candidate_ilp(const SchedILPContext& ctx, mask_t mask, int32_t max_wait_c
+    bool idx_vintrp = false;
+    int32_t wait_cycles = INT32_MAX;
+    unsigned num_dependents = 0;
+-   u_foreach_bit (i, mask) {
++   u_foreach_bit64 (i, mask) {
+       const InstrInfo& candidate = ctx.nodes[i];
+ 
+       /* Check if the candidate has pending dependencies. */
+@@ -923,10 +923,10 @@ select_instruction_vopd(const SchedILPContext& ctx, unsigned* vopd_compat)
+       return ctx.next_non_reorderable;
+ 
+    int num_vopd_odd_minus_even =
+-      (int)util_bitcount(ctx.vopd_odd_mask & mask) - (int)util_bitcount(ctx.vopd_even_mask & mask);
++      (int)util_bitcount64(ctx.vopd_odd_mask & mask) - (int)util_bitcount64(ctx.vopd_even_mask & mask);
+ 
+    unsigned cur = -1u;
+-   u_foreach_bit (i, mask) {
++   u_foreach_bit64 (i, mask) {
+       const InstrInfo& candidate = ctx.nodes[i];
+ 
+       /* Check if the candidate has pending dependencies. */
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 7fa9d0e..3de4130 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -3093,7 +3093,7 @@ radv_should_enable_binning(struct radv_cmd_buffer *cmd_buffer)
+          (pdev->info.gfx_level >= GFX12 ? G_028BBC_CONSERVATIVE_Z_EXPORT(ps->regs.ps.pa_sc_hisz_control)
+                                         : G_02880C_CONSERVATIVE_Z_EXPORT(db_shader_control));
+ 
+-      if (can_kill && can_reject)
++      if (pdev->info.max_render_backends > 4 && can_kill && can_reject)
+          return false;
+    }
+ 
+@@ -4821,6 +4821,38 @@ radv_emit_fsr_state(struct radv_cmd_buffer *cmd_buffer)
+ 
+    assert(pdev->info.gfx_level >= GFX10_3);
+ 
++   /* Smart Adaptive Hardware VRS for RDNA 3 iGPU (Radeon 780M):
++    * Only activates on high-res (>= 1920px) 3D passes with depth testing/writing,
++    * keeping 2D UI, text, HUD, post-processing, and geometry edges at native resolution. */
++   if (api_vrs_disabled && pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram &&
++       !render->vrs_att.iview && render->color_att_count == 1 && render->ds_att.iview &&
++       (d->vk.ds.depth.test_enable || d->vk.ds.depth.write_enable) &&
++       render->area.extent.width >= 1920 &&
++       ps && !ps->info.ps.writes_z && !ps->info.ps.disallow_force_vrs_per_vertex) {
++      static int smart_vrs_mode = -1;
++      if (smart_vrs_mode < 0) {
++         const char *env = getenv("RADV_780M_VRS");
++         if (!env || !strcmp(env, "2x1"))
++            smart_vrs_mode = 1;
++         else if (!strcmp(env, "2x2"))
++            smart_vrs_mode = 3;
++         else if (!strcmp(env, "1x2"))
++            smart_vrs_mode = 2;
++         else
++            smart_vrs_mode = 0;
++      }
++      if (smart_vrs_mode == 1) {
++         rate_x = 1;
++         rate_y = 0;
++      } else if (smart_vrs_mode == 2) {
++         rate_x = 0;
++         rate_y = 1;
++      } else if (smart_vrs_mode == 3) {
++         rate_x = 1;
++         rate_y = 1;
++      }
++   }
++
+    if (!render->vrs_att.iview) {
+       /* When the current subpass has no VRS attachment, the VRS rates are expected to be 1x1, so we
+        * can cheat by tweaking the different combiner modes.
+@@ -14702,6 +14734,11 @@ radv_emit_all_graphics_states(struct radv_cmd_buffer *cmd_buffer, bool indexed_d
+        (cmd_buffer->state.dirty & RADV_CMD_DIRTY(DB_SHADER_CONTROL)))
+       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(GFX12_HIZ_WA_STATE);
+ 
++   if (pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram &&
++       (cmd_buffer->state.dirty & (RADV_CMD_DIRTY(DEPTH_STENCIL_STATE) | RADV_CMD_DIRTY(CB_RENDER_STATE) |
++                                   RADV_CMD_DIRTY(GRAPHICS_PIPELINE) | RADV_CMD_DIRTY(GRAPHICS_SHADERS))))
++      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(FSR_STATE);
++
+    /* Determine whether GFX9 late scissor workaround should be applied based on:
+     * 1. radv_need_late_scissor_emission
+     * 2. any dirty dynamic flags that may cause context rolls
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index 26393e8..8cfd848 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1414,7 +1414,8 @@ radv_get_winsys_options(const struct radv_physical_device *pdev, struct radv_amd
+       .dump_ibs = RADV_DEBUG(instance, DUMP_IBS),
+       .dump_bo_history = RADV_DEBUG(instance, DUMP_BO_HISTORY),
+       .gtt_spill = !(instance->perftest_flags & RADV_PERFTEST_NO_GTT_SPILL),
+-      .always_valid_bos = !!(instance->perftest_flags & RADV_PERFTEST_LOCAL_BOS),
++      .always_valid_bos = !!(instance->perftest_flags & RADV_PERFTEST_LOCAL_BOS) ||
++                          (pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram),
+       .cs_domain_mode = radv_get_cs_domain_mode(pdev),
+    };
+ }
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index ebd9535..4126b24 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -120,7 +120,8 @@ radv_transfer_queue_enabled(const struct radv_physical_device *pdev)
+     * profile opts in (radv_enable_transfer_queue). */
+    if (pdev->info.sdma_ip_version == SDMA_UNKNOWN || !pdev->info.ip[AMD_IP_SDMA].num_queues ||
+        (!(instance->experimental_flags & RADV_EXPERIMENTAL_TRANSFER_QUEUE) &&
+-        !pdev->drirc.performance.enable_transfer_queue))
++        !pdev->drirc.performance.enable_transfer_queue &&
++        !(pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram)))
+       return false;
+ 
+    if (!radv_compute_queue_enabled(pdev))
+@@ -682,7 +683,8 @@ radv_get_binning_settings(const struct radv_physical_device *pdev, struct radv_b
+       settings->persistent_states_per_bin = 1;
+    }
+ 
+-   settings->fpovs_per_batch = 63;
++   settings->fpovs_per_batch =
++      (pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram) ? 255 : 63;
+ }
+ 
+ bool
+@@ -2857,10 +2859,11 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       (pdev->info.gfx_level >= GFX10 && pdev->info.family != CHIP_NAVI14 && !(RADV_DEBUG(instance, NO_NGG))) ||
+       pdev->info.gfx_level >= GFX11;
+ 
+-   /* TODO: Investigate if NGG culling helps on GFX11. */
++   /* Enable NGG culling on GFX11 APUs (Radeon 780M) to reduce rasterization/bandwidth load at high res. */
+    pdev->use_ngg_culling = pdev->use_ngg &&
+                            (pdev->info.gfx_level == GFX10 ||
+                             (pdev->info.gfx_level == GFX10_3 && pdev->info.family != CHIP_RAPHAEL_MENDOCINO) ||
++                            (pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram) ||
+                             instance->perftest_flags & RADV_PERFTEST_NGGC) &&
+                            !(RADV_DEBUG(instance, NO_NGGC));
+ 
+@@ -2878,14 +2881,17 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->rt_wave_size = 64;
+ 
+    if (pdev->info.gfx_level >= GFX10) {
+-      if (instance->perftest_flags & RADV_PERFTEST_CS_WAVE_32)
++      /* On small-CU GFX11 APUs (Radeon 780M, 12 CU), native Wave32 improves occupancy for CS/GE. */
++      if ((instance->perftest_flags & RADV_PERFTEST_CS_WAVE_32) ||
++          (pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram))
+          pdev->cs_wave_size = 32;
+ 
+       /* For pixel shaders, wave64 is recommended. */
+       if (instance->perftest_flags & RADV_PERFTEST_PS_WAVE_32)
+          pdev->ps_wave_size = 32;
+ 
+-      if (instance->perftest_flags & RADV_PERFTEST_GE_WAVE_32)
++      if ((instance->perftest_flags & RADV_PERFTEST_GE_WAVE_32) ||
++          (pdev->info.gfx_level == GFX11 && !pdev->info.has_dedicated_vram))
+          pdev->ge_wave_size = 32;
+ 
+       /* Default to 32 on RDNA as that gives better perf due to less issues with divergence.
+diff --git a/src/gallium/drivers/radeonsi/si_state_binning.c b/src/gallium/drivers/radeonsi/si_state_binning.c
+index b51ce93..3b8e632 100644
+--- a/src/gallium/drivers/radeonsi/si_state_binning.c
++++ b/src/gallium/drivers/radeonsi/si_state_binning.c
+@@ -506,7 +506,8 @@ void si_emit_dpbb_state(struct si_context *sctx, unsigned index)
+     *    gfx9-10: [0, 255] (0 = unlimited)
+     *    gfx11: [1, 255] (255 = unlimited)
+     */
+-   unsigned fpovs_per_batch = 63;
++   unsigned fpovs_per_batch =
++      (sctx->gfx_level == GFX11 && !sscreen->info.has_dedicated_vram) ? 255 : 63;
+ 
+    /* Emit registers. */
+    struct uvec2 bin_size_extend = {};
