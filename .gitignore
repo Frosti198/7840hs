@@ -10,14 +10,21 @@ asm-bt-guardian/noctalia-bt-guardian
 asm-clip/asm-clip
 asm-fetch/asm-fetch
 asm-fetch/bench_fetch
+asm-niri-game-mode/niri-game-mode
+asm-niri-game-mode/bench_game_mode
+asm-niri-msg/niri-msg
+asm-niri-msg/bench_niri_msg
 asm-noctalia-msg/noctalia-msg
 asm-noctalia-msg/bench_ipc
+asm-prompt/asm-prompt
+asm-prompt/bench_prompt
 asm-rust-c-bench/bench_runner
 ds4-clone-pro/ds4-clone-tune
 ft9201-driver/ft9201-ctl
 ft9201-driver/pam_ft_dual.so
 ft9201-driver/test_driver
 ft9201-driver/test_pam_dual
+ytm-spt/target/
 
 # Third-party / proprietary fetched blobs & out-of-tree libfprint build
 ft9201-driver/libfprint-patch/blobs/

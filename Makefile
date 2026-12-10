@@ -2,7 +2,10 @@ NATIVE_DIRS := \
 	asm-bt-guardian \
 	asm-clip \
 	asm-fetch \
+	asm-niri-game-mode \
+	asm-niri-msg \
 	asm-noctalia-msg \
+	asm-prompt \
 	asm-rust-c-bench \
 	ds4-clone-pro \
 	ft9201-driver
@@ -23,10 +26,16 @@ test: all
 		asm-bt-guardian/test_suite.py \
 		asm-clip/test_suite.py \
 		asm-fetch/test_suite.py \
+		asm-niri-game-mode/test_suite.py \
+		asm-niri-msg/test_suite.py \
 		asm-noctalia-msg/test_suite.py \
+		asm-prompt/test_suite.py \
 		ds4-clone-pro/test_suite.py
 	@echo "==> Smoke checking compiled binaries"
 	@./asm-fetch/asm-fetch --pipe >/dev/null
+	@./asm-prompt/asm-prompt --left --no-newline >/dev/null
+	@test -x ./asm-niri-msg/niri-msg
+	@test -x ./asm-niri-game-mode/niri-game-mode
 	@test -x ./asm-noctalia-msg/noctalia-msg
 	@test -x ./asm-clip/asm-clip
 	@test -x ./asm-bt-guardian/noctalia-bt-guardian
