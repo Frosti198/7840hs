@@ -8,10 +8,15 @@ dist/
 # Compiled binaries
 asm-bt-guardian/noctalia-bt-guardian
 asm-clip/asm-clip
+asm-clip/bench_clip_opt
 asm-fetch/asm-fetch
 asm-fetch/bench_fetch
+asm-grep/asm-grep
+asm-ls/asm-ls
+asm-ls/bench_ls
 asm-niri-game-mode/niri-game-mode
 asm-niri-game-mode/bench_game_mode
+asm-niri-game-mode/bench_soa_vs_aos
 asm-niri-msg/niri-msg
 asm-niri-msg/bench_niri_msg
 asm-noctalia-msg/noctalia-msg
@@ -19,12 +24,23 @@ asm-noctalia-msg/bench_ipc
 asm-prompt/asm-prompt
 asm-prompt/bench_prompt
 asm-rust-c-bench/bench_runner
+av1-cleanroom-bench/av1_bench
+av1-cleanroom-bench/*.ivf
 ds4-clone-pro/ds4-clone-tune
+fast-dpdfnet-ladspa/test_dpdfnet
+fast-dpdfnet-ladspa/*.so
+fast-dpdfnet-ladspa/.venv/
+fast-dpdfnet-ladspa/upstream/
+fiio-dsp/target/
 ft9201-driver/ft9201-ctl
 ft9201-driver/pam_ft_dual.so
 ft9201-driver/test_driver
 ft9201-driver/test_pam_dual
+jd10-hifi/test_jd10_hifi
+jd10-hifi/*.so
+max-opt-bench/bench_runner
 ytm-spt/target/
+zram-bench-opt/bench_zram
 
 # Third-party / proprietary fetched blobs & out-of-tree libfprint build
 ft9201-driver/libfprint-patch/blobs/

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 2,
+  "name": "YouTube Hardware AV1 Force (Chrome Spoof for Zen)",
+  "version": "2.6.0",
+  "description": "Spoofs Chrome UA + MediaCapabilities strictly on YouTube so Zen Browser gets native hardware AV1 (VA-API) with 4K VP9 fallback.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "yt-av1-force@local"
+    }
+  },
+  "permissions": [
+    "webRequest",
+    "webRequestBlocking",
+    "*://*.youtube.com/*",
+    "*://youtube.com/*",
+    "*://*.googlevideo.com/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.youtube.com/*", "*://youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

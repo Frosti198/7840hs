@@ -229,14 +229,23 @@ wl_fd_q:         resd FD_Q_CAP
 wl_fd_q_head:    resd 1
 wl_fd_q_tail:    resd 1
 
+alignb 64
 wl_rx_len:       resq 1
+alignb 64
 wl_rx_buf:       resb WL_RX_CAP
+alignb 64
 wl_tx_buf:       resb WL_TX_CAP
+alignb 64
 wl_cmsg_buf:     resb 256
 ipc_rx_buf:      resb 128
 
+alignb 64
 index_buf:       resb INDEX_MAX_BYTES
+alignb 64
+slot_hashes:     resq MAX_ITEMS + 8          ; SoA shadow array for 8-wide AVX-512F dedup
+alignb 64
 io_chunk_buf:    resb IO_CHUNK_CAP
+alignb 64
 menu_buf:        resb MENU_BUF_CAP
 num_scratch:     resb 32
 
@@ -426,11 +435,54 @@ starts_with:
     mov     eax, 1
     ret
 
+; AVX-512 2x ILP memcpy (128 bytes/iter) with fast 64B / 8B / 1B tails (no rep movsb startup stall)
+align 16
 memcpy_n:
     ; rdi = dst, rsi = src, rdx = n
-    mov     rcx, rdx
-    cld
-    rep     movsb
+    cmp     rdx, 128
+    jb      .chk64
+align 16
+.lp128:
+    vmovdqu64 zmm0, [rsi]
+    vmovdqu64 zmm1, [rsi + 64]
+    vmovdqu64 [rdi], zmm0
+    vmovdqu64 [rdi + 64], zmm1
+    add     rsi, 128
+    add     rdi, 128
+    sub     rdx, 128
+    cmp     rdx, 128
+    jae     .lp128
+.chk64:
+    cmp     rdx, 64
+    jb      .chk8
+    vmovdqu64 zmm0, [rsi]
+    vmovdqu64 [rdi], zmm0
+    add     rsi, 64
+    add     rdi, 64
+    sub     rdx, 64
+.chk8:
+    cmp     rdx, 8
+    jb      .tail1
+align 16
+.lp8:
+    mov     rax, [rsi]
+    mov     [rdi], rax
+    add     rsi, 8
+    add     rdi, 8
+    sub     rdx, 8
+    cmp     rdx, 8
+    jae     .lp8
+.tail1:
+    test    rdx, rdx
+    jz      .done
+.lp1:
+    mov     al, [rsi]
+    mov     [rdi], al
+    inc     rsi
+    inc     rdi
+    dec     rdx
+    jnz     .lp1
+.done:
     ret
 
 strcpy_lim:
@@ -515,6 +567,8 @@ getenv_val:
     pop     rbx
     ret
 
+; Divisionless u64 -> decimal using Granlund-Montgomery magic multiply (/10)
+align 16
 u64_to_dec:
     ; rdi = value, rsi = dst buffer -> rax = len (NUL-terminated)
     push    rbx
@@ -522,21 +576,26 @@ u64_to_dec:
     lea     rcx, [rel num_scratch + 31]
     mov     byte [rcx], 0
     mov     r8, rcx
+    mov     rbx, 0xCCCCCCCCCCCCCCCD
     test    rax, rax
     jnz     .div_lp
     dec     rcx
     mov     byte [rcx], '0'
     jmp     .copy
+align 16
 .div_lp:
-    test    rax, rax
-    jz      .copy
-    xor     edx, edx
-    mov     rbx, 10
-    div     rbx
-    add     dl, '0'
+    mov     r9, rax
+    mul     rbx                             ; rdx:rax = n * magic
+    shr     rdx, 3                          ; rdx = q = n / 10
+    lea     r10, [rdx + rdx * 4]            ; q * 5
+    add     r10, r10                        ; q * 10
+    sub     r9, r10                         ; r = n - q * 10
+    add     r9b, '0'
     dec     rcx
-    mov     [rcx], dl
-    jmp     .div_lp
+    mov     [rcx], r9b
+    mov     rax, rdx
+    test    rax, rax
+    jnz     .div_lp
 .copy:
     mov     rdx, r8
     sub     rdx, rcx                        ; len
@@ -603,20 +662,68 @@ write_all:
     pop     rbx
     ret
 
+; 4-way ILP hardware CRC32Q (SSE4.2, 32 bytes/iter) + splitmix64 64-bit avalanche
+align 16
 fnv1a_64:
     ; rdi = buf, rsi = len -> rax = 64-bit hash
-    mov     rax, 0xcbf29ce484222325
-    mov     r8, 0x100000001b3
+    mov     r8, 0x9e3779b97f4a7c15
+    mov     r9, 0xbf58476d1ce4e5b9
+    mov     r10, 0x94d049bb133111eb
+    mov     r11, rsi
     xor     ecx, ecx
-.lp:
+    lea     rdx, [rsi - 32]
+    cmp     rsi, 32
+    jb      .tail8
+align 16
+.lp32:
+    crc32   r8,  qword [rdi + rcx]
+    crc32   r9,  qword [rdi + rcx + 8]
+    crc32   r10, qword [rdi + rcx + 16]
+    crc32   r11, qword [rdi + rcx + 24]
+    add     rcx, 32
+    cmp     rcx, rdx
+    jbe     .lp32
+.tail8:
+    lea     rdx, [rsi - 8]
+    cmp     rcx, rdx
+    jg      .tail1
+align 16
+.lp8:
+    crc32   r8,  qword [rdi + rcx]
+    add     rcx, 8
+    cmp     rcx, rdx
+    jle     .lp8
+.tail1:
     cmp     rcx, rsi
-    jge     .done
-    movzx   edx, byte [rdi + rcx]
-    xor     rax, rdx
-    imul    rax, r8
+    jge     .mix
+.lp1:
+    crc32   r8d, byte [rdi + rcx]
     inc     rcx
-    jmp     .lp
-.done:
+    cmp     rcx, rsi
+    jl      .lp1
+.mix:
+    ; Combine 4 independent 32-bit CRC lanes + length into full 64-bit splitmix64 hash
+    rol     r9, 17
+    rol     r10, 31
+    rol     r11, 47
+    mov     rax, r8
+    xor     rax, r9
+    xor     rax, r10
+    xor     rax, r11
+    xor     rax, rsi
+    mov     rdx, rax
+    shr     rdx, 30
+    xor     rax, rdx
+    mov     rcx, 0xbf58476d1ce4e5b9
+    imul    rax, rcx
+    mov     rdx, rax
+    shr     rdx, 27
+    xor     rax, rdx
+    mov     rcx, 0x94d049bb133111eb
+    imul    rax, rcx
+    mov     rdx, rax
+    shr     rdx, 31
+    xor     rax, rdx
     ret
 
 ; ============================================================================
@@ -1080,6 +1187,7 @@ load_index:
     jz      .ok
     call    save_index
 .ok:
+    call    sync_slot_hashes
     pop     r14
     pop     r13
     pop     r12
@@ -1089,11 +1197,45 @@ load_index:
 
 .empty:
     call    init_empty_index
+    call    sync_slot_hashes
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; Sync 64-byte aligned SoA slot_hashes[] shadow array from index_buf (+8 sentinel zeros)
+align 16
+sync_slot_hashes:
+    lea     rdi, [rel index_buf]
+    mov     ecx, [rdi + 8]
+    cmp     ecx, MAX_ITEMS
+    jbe     .cnt_ok
+    mov     ecx, MAX_ITEMS
+.cnt_ok:
+    lea     rsi, [rdi + HEADER_SIZE + SL_HASH]
+    lea     rdx, [rel slot_hashes]
+    xor     eax, eax
+align 16
+.lp:
+    cmp     eax, ecx
+    jge     .pad
+    mov     r8, [rsi]
+    mov     [rdx + rax * 8], r8
+    add     rsi, SLOT_SIZE
+    inc     eax
+    jmp     .lp
+.pad:
+    xor     r8d, r8d
+    mov     [rdx + rax * 8], r8
+    mov     [rdx + rax * 8 + 8], r8
+    mov     [rdx + rax * 8 + 16], r8
+    mov     [rdx + rax * 8 + 24], r8
+    mov     [rdx + rax * 8 + 32], r8
+    mov     [rdx + rax * 8 + 40], r8
+    mov     [rdx + rax * 8 + 48], r8
+    mov     [rdx + rax * 8 + 56], r8
     ret
 
 prune_expired_and_missing:
@@ -1176,6 +1318,9 @@ save_index:
     mov     eax, MAX_ITEMS
     mov     [rdi + 8], eax
 .ok_cnt:
+    call    sync_slot_hashes
+    lea     rdi, [rel index_buf]
+    mov     eax, [rdi + 8]
     imul    r12d, eax, SLOT_SIZE
     add     r12d, HEADER_SIZE
 
@@ -1592,20 +1737,34 @@ store_clipboard_item:
     call    fnv1a_64
     mov     r15, rax                        ; 64-bit hash
 
-    ; Check deduplication in index_buf
-    lea     rcx, [rel index_buf]
-    mov     ebx, [rcx + 8]
-    xor     eax, eax
-    add     rcx, HEADER_SIZE
-.dedup_lp:
+    ; Check deduplication via 8-wide AVX-512F scan over alignb 64 SoA slot_hashes[]
+    lea     r10, [rel index_buf]
+    mov     ebx, [r10 + 8]                  ; count
+    test    ebx, ebx
+    jz      .insert_new
+    vpbroadcastq zmm0, r15                  ; target 64-bit hash
+    lea     r11, [rel slot_hashes]
+    xor     r8d, r8d                        ; chunk base index (step 8)
+align 16
+.dedup_vec8:
+    cmp     r8d, ebx
+    jge     .insert_new
+    vpcmpeqq k1, zmm0, [r11 + r8 * 8]
+    kmovw   r9d, k1
+    test    r9d, r9d
+    jz      .dedup_next8
+.dedup_hit_bit:
+    tzcnt   eax, r9d
+    add     eax, r8d
     cmp     eax, ebx
     jge     .insert_new
-    cmp     [rcx + SL_HASH], r15
-    jne     .dedup_next
+    ; Verify exact size & kind in AoS index_buf slot eax
+    imul    ecx, eax, SLOT_SIZE
+    lea     rcx, [r10 + HEADER_SIZE + rcx]
     cmp     [rcx + SL_SIZE], r13d
-    jne     .dedup_next
+    jne     .dedup_clear_bit
     cmp     word [rcx + SL_KIND], r14w
-    jne     .dedup_next
+    jne     .dedup_clear_bit
     ; Duplicate found at index eax: refresh timestamp, promote if needed & save
     push    rax
     push    rcx
@@ -1620,10 +1779,13 @@ store_clipboard_item:
 .dedup_save:
     call    save_index
     jmp     .out
-.dedup_next:
-    add     rcx, SLOT_SIZE
-    inc     eax
-    jmp     .dedup_lp
+.dedup_clear_bit:
+    blsr    r9d, r9d                        ; clear lowest set bit (BMI1)
+    test    r9d, r9d
+    jnz     .dedup_hit_bit
+.dedup_next8:
+    add     r8d, 8
+    jmp     .dedup_vec8
 
 .insert_new:
     ; Evict oldest if full

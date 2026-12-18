@@ -62,10 +62,8 @@ section .rodata
 
     req_outputs:        db '"Outputs"', 10
     req_outputs_len     equ $ - req_outputs
-    req_workspaces:     db '"Workspaces"', 10
-    req_workspaces_len  equ $ - req_workspaces
-    req_windows:        db '"Windows"', 10
-    req_windows_len     equ $ - req_windows
+    req_snapshot_batch: db '"Outputs"', 10, '"Workspaces"', 10, '"Windows"', 10
+    req_snapshot_len    equ $ - req_snapshot_batch
     req_event_stream:   db '"EventStream"', 10
     req_event_stream_len equ $ - req_event_stream
     req_load_cfg:       db '{"Action":{"LoadConfigFile":{}}}', 10
@@ -142,7 +140,7 @@ section .rodata
     reconnect_ts:       dq 1, 500000000     ; 1.5 seconds
 
 section .bss
-    align 16
+    alignb 64
     flag_watch:         resq 1
     flag_dry_run:       resq 1
     envp_ptr:           resq 1
@@ -152,6 +150,8 @@ section .bss
     cfg_read_buf:       resb 1024
 
     sockaddr_un:        resb 110
+    alignb 8
+    sockaddr_len:       resq 1      ; 0 = not resolved yet
     sock_path_buf:      resb 108
     dir_path_buf:       resb 64
     dir_buf:            resb DIR_BUF_SIZE
@@ -160,16 +160,27 @@ section .bss
     stream_buf:         resb STREAM_BUF_SIZE
     stream_len:         resq 1
 
-    ; State tables
+    alignb 64
     out_count:          resq 1
     ws_count:           resq 1
     win_count:          resq 1
     has_workspaces:     resq 1
     has_windows:        resq 1
 
+    alignb 64
     outputs_tbl:        resb MAX_OUTPUTS * OUT_ENTRY_SZ
+    alignb 64
     workspaces_tbl:     resb MAX_WORKSPACES * WS_ENTRY_SZ
-    windows_tbl:        resb MAX_WINDOWS * WIN_ENTRY_SZ
+
+    ; SoA window arrays (64-byte cache-line & ZMM aligned, +8 sentinel pad)
+    alignb 64
+    win_id:             resq MAX_WINDOWS + 8
+    alignb 64
+    win_ws:             resq MAX_WINDOWS + 8
+    alignb 64
+    win_w:              resq MAX_WINDOWS + 8
+    alignb 64
+    win_h:              resq MAX_WINDOWS + 8
 
     ; Hysteresis state
     hyst_applied:       resq 1      ; -1 = None, 0 = off, 1 = on
@@ -264,25 +275,32 @@ strlcpy_safe:
 .d:
     ret
 
+; Divisionless u64 -> decimal using Granlund-Montgomery magic multiply (/10)
+; q = (n * 0xCCCCCCCCCCCCCCCD) >> 67; r = n - q*10
 u64_to_dec:
     sub rsp, 32
     lea r8, [rsp + 31]
     mov byte [r8], 0
     mov rax, rdi
-    mov rcx, 10
+    mov r9, 0xCCCCCCCCCCCCCCCD
     test rax, rax
-    jnz .div
+    jnz .loop
     dec r8
     mov byte [r8], '0'
     jmp .cp
-.div:
-    xor edx, edx
-    div rcx
-    add dl, '0'
+.loop:
+    mov r10, rax                ; save n
+    mul r9                      ; rdx:rax = n * magic
+    shr rdx, 3                  ; rdx = q = n / 10
+    lea rcx, [rdx + rdx * 4]    ; q * 5
+    add rcx, rcx                ; q * 10
+    sub r10, rcx                ; r = n - q * 10
+    add r10b, '0'
     dec r8
-    mov [r8], dl
+    mov [r8], r10b
+    mov rax, rdx
     test rax, rax
-    jnz .div
+    jnz .loop
 .cp:
     mov rdi, rsi
     mov rsi, r8
@@ -350,22 +368,20 @@ getenv_val:
     pop rbx
     ret
 
-; Monotonic time in milliseconds -> rax
+; Divisionless monotonic time in milliseconds -> rax
+; tv_nsec (0..999_999_999) / 1_000_000 = (ns * 0x431BDE82D7B634DB) >> 82
 now_ms:
     mov eax, SYS_clock_gettime
     mov edi, CLOCK_MONOTONIC
     lea rsi, [ts_now]
     syscall
-    mov rax, [ts_now]
-    imul rax, rax, 1000
-    mov rcx, [ts_now + 8]
-    mov rdx, 0
-    push rax
-    mov rax, rcx
-    mov rcx, 1000000
-    div rcx
-    pop rdx
-    add rax, rdx
+    mov r8, [ts_now]
+    imul r8, r8, 1000
+    mov rax, [ts_now + 8]
+    mov rcx, 0x431BDE82D7B634DB
+    mul rcx
+    shr rdx, 18
+    lea rax, [r8 + rdx]
     ret
 
 ; ---------------------------------------------------------------------------
@@ -475,26 +491,42 @@ find_socket:
     xor eax, eax
     ret
 
-; Open & connect UNIX socket -> rax = fd or -1
-connect_niri:
+; Resolve and cache sockaddr_un + sockaddr_len once (0 repeated env/dir scans)
+init_socket_addr:
     push rbx
-    push r12
     call find_socket
     test rax, rax
-    jz .err
+    jz .fail
     mov rbx, rax
     mov rdi, rbx
     call strlen
     cmp rax, 107
-    ja .err
-    mov r12, rax
-
+    ja .fail
+    lea rcx, [rax + 3]
+    mov [sockaddr_len], rcx
     lea rdi, [sockaddr_un]
     mov word [rdi], AF_UNIX
     add rdi, 2
     mov rsi, rbx
     call stpcpy_nul
+    mov eax, 1
+    pop rbx
+    ret
+.fail:
+    mov qword [sockaddr_len], 0
+    xor eax, eax
+    pop rbx
+    ret
 
+; Open & connect UNIX socket using cached sockaddr_un -> rax = fd or -1
+connect_niri:
+    push rbx
+    cmp qword [sockaddr_len], 0
+    jne .have_addr
+    call init_socket_addr
+    test eax, eax
+    jz .err
+.have_addr:
     mov eax, SYS_socket
     mov edi, AF_UNIX
     mov esi, SOCK_STREAM
@@ -507,21 +539,20 @@ connect_niri:
     mov eax, SYS_connect
     mov rdi, rbx
     lea rsi, [sockaddr_un]
-    lea rdx, [r12 + 3]
+    mov rdx, [sockaddr_len]
     syscall
     test rax, rax
     js .close_err
     mov rax, rbx
-    pop r12
     pop rbx
     ret
 .close_err:
     mov eax, SYS_close
     mov rdi, rbx
     syscall
+    mov qword [sockaddr_len], 0 ; invalidate cache on disconnect/restart
 .err:
     mov rax, -1
-    pop r12
     pop rbx
     ret
 
@@ -596,14 +627,67 @@ json_skip_ws:
     inc rsi
     jmp .l
 
-; Skip JSON string starting at '"' (handles \" and \\)
+; AVX-512BW 64-byte newline scanner: rdi = start, rsi = end -> rax = ptr to '\n' or end
+align 16
+find_newline_avx512:
+    mov rax, rdi
+    mov ecx, 10
+    vpbroadcastb zmm0, ecx
+    lea rdx, [rsi - 64]
+align 16
+.vec64:
+    cmp rax, rdx
+    ja .tail
+    vpcmpeqb k1, zmm0, [rax]
+    kmovq rcx, k1
+    test rcx, rcx
+    jnz .hit64
+    add rax, 64
+    jmp .vec64
+.hit64:
+    tzcnt rcx, rcx
+    add rax, rcx
+    ret
+align 16
+.tail:
+    cmp rax, rsi
+    jge .done
+    cmp byte [rax], 10
+    je .done
+    inc rax
+    jmp .tail
+.done:
+    ret
+
+; AVX-512BW 64-byte JSON string skipper starting at '"' (handles \" and \\)
+align 16
 json_skip_string:
     cmp rsi, r8
     jge .d
     cmp byte [rsi], '"'
     jne .d
     inc rsi
-.l:
+    mov eax, '"'
+    vpbroadcastb zmm0, eax
+    mov eax, '\'
+    vpbroadcastb zmm1, eax
+    lea rcx, [r8 - 64]
+align 16
+.vec64:
+    cmp rsi, rcx
+    ja .scalar
+    vpcmpeqb k1, zmm0, [rsi]
+    vpcmpeqb k2, zmm1, [rsi]
+    korq k1, k1, k2
+    kmovq rax, k1
+    test rax, rax
+    jnz .hit64
+    add rsi, 64
+    jmp .vec64
+.hit64:
+    tzcnt rax, rax
+    add rsi, rax
+.scalar:
     cmp rsi, r8
     jge .d
     mov al, [rsi]
@@ -611,11 +695,11 @@ json_skip_string:
     cmp al, '"'
     je .d
     cmp al, '\'
-    jne .l
+    jne .vec64
     cmp rsi, r8
     jge .d
     inc rsi
-    jmp .l
+    jmp .vec64
 .d:
     ret
 
@@ -851,21 +935,13 @@ json_parse_size_pair:
     ret
 
 ; ---------------------------------------------------------------------------
-; Parse "Outputs" RPC response into outputs_tbl
+; Parse "Outputs" RPC response (rsi = start, r8 = end) into outputs_tbl
 ; ---------------------------------------------------------------------------
-refresh_outputs:
+parse_outputs_buf:
     push rbx
     push r12
     push r13
-    lea rsi, [req_outputs]
-    mov rdx, req_outputs_len
-    call niri_rpc
-    test rax, rax
-    jle .done
-
     mov qword [out_count], 0
-    lea rsi, [rpc_buf]
-    lea r8, [rpc_buf + rax]
 
     ; Expect {"Ok":{"Outputs":{ ... }}}
     mov dl, '{'
@@ -1030,6 +1106,19 @@ refresh_outputs:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; Fetch "Outputs" over $NIRI_SOCKET and parse into outputs_tbl
+refresh_outputs:
+    lea rsi, [req_outputs]
+    mov rdx, req_outputs_len
+    call niri_rpc
+    test rax, rax
+    jle .ret_none
+    lea rsi, [rpc_buf]
+    lea r8, [rpc_buf + rax]
+    jmp parse_outputs_buf
+.ret_none:
     ret
 
 ; Check if output name at rdi exists in outputs_tbl -> eax = 1 or 0
@@ -1208,59 +1297,100 @@ parse_workspaces_array:
     ret
 
 ; ---------------------------------------------------------------------------
-; Upsert window (rdi=id, rsi=ws_id, rdx=w, rcx=h) into windows_tbl
+; AVX-512 8-wide window ID search in aligned SoA win_id[]
+; Input: rdi = target window id
+; Output: rax = index in [0..win_count), or -1 if not found
+; ---------------------------------------------------------------------------
+find_window_idx:
+    mov r10, [win_count]
+    test r10, r10
+    jz .not_found
+    vpbroadcastq zmm0, rdi
+    xor r9, r9
+    lea r11, [win_id]
+.vec8:
+    cmp r9, r10
+    jge .not_found
+    vpcmpeqq k1, zmm0, [r11 + r9 * 8]
+    kmovw eax, k1
+    test eax, eax
+    jnz .hit
+    add r9, 8
+    jmp .vec8
+.hit:
+    tzcnt eax, eax
+    add rax, r9
+    cmp rax, r10
+    jae .not_found
+    ret
+.not_found:
+    mov rax, -1
+    ret
+
+; Keep sentinel tail (-1) clean for up to 7 slots past win_count
+pad_win_sentinels:
+    mov r10, [win_count]
+    mov qword [win_id + r10 * 8], -1
+    mov qword [win_ws + r10 * 8], -1
+    mov qword [win_id + r10 * 8 + 8], -1
+    mov qword [win_ws + r10 * 8 + 8], -1
+    mov qword [win_id + r10 * 8 + 16], -1
+    mov qword [win_ws + r10 * 8 + 16], -1
+    mov qword [win_id + r10 * 8 + 24], -1
+    mov qword [win_ws + r10 * 8 + 24], -1
+    mov qword [win_id + r10 * 8 + 32], -1
+    mov qword [win_ws + r10 * 8 + 32], -1
+    mov qword [win_id + r10 * 8 + 40], -1
+    mov qword [win_ws + r10 * 8 + 40], -1
+    mov qword [win_id + r10 * 8 + 48], -1
+    mov qword [win_ws + r10 * 8 + 48], -1
+    ret
+
+; ---------------------------------------------------------------------------
+; Upsert window (rdi=id, rsi=ws_id, rdx=w, rcx=h) into SoA arrays
 ; ---------------------------------------------------------------------------
 upsert_window:
-    xor r9, r9
-    mov r10, [win_count]
-.search:
-    cmp r9, r10
-    jge .append
-    imul r11, r9, WIN_ENTRY_SZ
-    cmp [windows_tbl + r11], rdi
-    je .write_slot
-    inc r9
-    jmp .search
-.append:
-    cmp r10, MAX_WINDOWS
+    call find_window_idx
+    cmp rax, 0
+    jge .write_slot
+    mov rax, [win_count]
+    cmp rax, MAX_WINDOWS
     jge .done
-    imul r11, r10, WIN_ENTRY_SZ
     inc qword [win_count]
+    mov [win_id + rax * 8], rdi
+    mov [win_ws + rax * 8], rsi
+    mov [win_w  + rax * 8], rdx
+    mov [win_h  + rax * 8], rcx
+    jmp pad_win_sentinels
 .write_slot:
-    mov [windows_tbl + r11], rdi
-    mov [windows_tbl + r11 + 8], rsi
-    mov [windows_tbl + r11 + 16], rdx
-    mov [windows_tbl + r11 + 24], rcx
+    mov [win_id + rax * 8], rdi
+    mov [win_ws + rax * 8], rsi
+    mov [win_w  + rax * 8], rdx
+    mov [win_h  + rax * 8], rcx
 .done:
     ret
 
-; Remove window by id (rdi)
+; Remove window by id (rdi) from SoA arrays
 remove_window:
-    xor r9, r9
+    call find_window_idx
+    cmp rax, 0
+    jl .done
     mov r10, [win_count]
-.search:
-    cmp r9, r10
-    jge .done
-    imul r11, r9, WIN_ENTRY_SZ
-    cmp [windows_tbl + r11], rdi
-    je .found
-    inc r9
-    jmp .search
-.found:
     dec r10
     mov [win_count], r10
-    cmp r9, r10
-    je .done
-    ; Swap last slot into r9
-    imul rax, r10, WIN_ENTRY_SZ
-    mov rdx, [windows_tbl + rax]
-    mov [windows_tbl + r11], rdx
-    mov rdx, [windows_tbl + rax + 8]
-    mov [windows_tbl + r11 + 8], rdx
-    mov rdx, [windows_tbl + rax + 16]
-    mov [windows_tbl + r11 + 16], rdx
-    mov rdx, [windows_tbl + rax + 24]
-    mov [windows_tbl + r11 + 24], rdx
+    cmp rax, r10
+    je .pad
+    ; Swap last slot into rax
+    mov rdx, [win_id + r10 * 8]
+    mov [win_id + rax * 8], rdx
+    mov rdx, [win_ws + r10 * 8]
+    mov [win_ws + rax * 8], rdx
+    mov rdx, [win_w  + r10 * 8]
+    mov [win_w  + rax * 8], rdx
+    mov rdx, [win_h  + r10 * 8]
+    mov [win_h  + rax * 8], rdx
+.pad:
+    jmp pad_win_sentinels
 .done:
     ret
 
@@ -1431,6 +1561,7 @@ parse_single_window:
 ; Parse windows array [ {...}, ... ]
 parse_windows_array:
     mov qword [win_count], 0
+    call pad_win_sentinels
     mov dl, '['
     call json_expect_char
     test eax, eax
@@ -1491,21 +1622,19 @@ parse_layouts_changes:
     pop rax
     test ecx, ecx
     jz .outer
-    ; Update matching window's w/h
-    xor r9, r9
-    mov r10, [win_count]
-.uloop:
-    cmp r9, r10
-    jge .outer
-    imul r11, r9, WIN_ENTRY_SZ
-    cmp [windows_tbl + r11], r12
-    jne .unext
-    mov [windows_tbl + r11 + 16], rax
-    mov [windows_tbl + r11 + 24], rdx
+    ; Update matching window's w/h via AVX-512 SoA lookup
+    push rax
+    push rdx
+    mov rdi, r12
+    call find_window_idx
+    mov r11, rax
+    pop rdx
+    pop rax
+    cmp r11, 0
+    jl .outer
+    mov [win_w + r11 * 8], rax
+    mov [win_h + r11 * 8], rdx
     jmp .outer
-.unext:
-    inc r9
-    jmp .uloop
 .oend:
     inc rsi
 .done:
@@ -1751,7 +1880,86 @@ feed_event_line:
     ret
 
 ; ---------------------------------------------------------------------------
+; AVX-512 16-wide (2x ILP unrolled) check if any window on active workspace covers (ow, oh)
+; Input: r13 = ws_id, r14 = ow, r15 = oh -> eax = 1 if covered, 0 otherwise
+; ---------------------------------------------------------------------------
+align 16
+scan_windows_avx512:
+    mov r10, [win_count]
+    test r10, r10
+    jz .no
+    vpbroadcastq zmm0, r13              ; active ws_id
+    vpbroadcastq zmm1, r14              ; output width
+    vpbroadcastq zmm2, r15              ; output height
+    mov eax, SIZE_SLACK
+    vpbroadcastq zmm3, rax              ; slack = 2
+    xor r9, r9
+    lea rcx, [win_ws]
+    lea rdx, [win_w]
+    lea r11, [win_h]
+    lea r8, [r10 - 16]
+align 16
+.loop16:
+    cmp r9, r8
+    jg .loop8
+    vpcmpeqq k1, zmm0, [rcx + r9 * 8]
+    vpcmpeqq k4, zmm0, [rcx + r9 * 8 + 64]
+    korw k7, k1, k4
+    ktestw k7, k7
+    jz .next16
+    ; Check lane A (0..7) and lane B (8..15) in parallel (ILP on Zen 4 ZMM ports)
+    vpsubq zmm4, zmm1, [rdx + r9 * 8]
+    vpsubq zmm6, zmm1, [rdx + r9 * 8 + 64]
+    vpabsq zmm4, zmm4
+    vpabsq zmm6, zmm6
+    vpcmpgtq k2, zmm4, zmm3
+    vpcmpgtq k5, zmm6, zmm3
+    vpsubq zmm5, zmm2, [r11 + r9 * 8]
+    vpsubq zmm7, zmm2, [r11 + r9 * 8 + 64]
+    vpabsq zmm5, zmm5
+    vpabsq zmm7, zmm7
+    vpcmpgtq k3, zmm5, zmm3
+    vpcmpgtq k6, zmm7, zmm3
+    korw k2, k2, k3
+    korw k5, k5, k6
+    kandnw k1, k2, k1
+    kandnw k4, k5, k4
+    korw k1, k1, k4
+    ktestw k1, k1
+    jnz .yes
+.next16:
+    add r9, 16
+    jmp .loop16
+align 16
+.loop8:
+    cmp r9, r10
+    jge .no
+    vpcmpeqq k1, zmm0, [rcx + r9 * 8]
+    ktestw k1, k1
+    jz .next8
+    vpsubq zmm4, zmm1, [rdx + r9 * 8]
+    vpabsq zmm4, zmm4
+    vpcmpgtq k2, zmm4, zmm3
+    vpsubq zmm5, zmm2, [r11 + r9 * 8]
+    vpabsq zmm5, zmm5
+    vpcmpgtq k3, zmm5, zmm3
+    korw k2, k2, k3
+    kandnw k1, k2, k1
+    ktestw k1, k1
+    jnz .yes
+.next8:
+    add r9, 8
+    jmp .loop8
+.yes:
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; ---------------------------------------------------------------------------
 ; Check if any window on an active workspace covers its output (within SIZE_SLACK)
+; Outer loop: active workspaces -> output dims -> 8-wide AVX-512 SoA window scan
 ; Returns rax = 1 if covering, 0 otherwise
 ; ---------------------------------------------------------------------------
 is_covering:
@@ -1765,39 +1973,29 @@ is_covering:
     je .no
     cmp qword [has_windows], 0
     je .no
+    cmp qword [win_count], 0
+    je .no
 
-    xor r12, r12                ; win index
-.win_loop:
-    cmp r12, [win_count]
-    jge .no
-    imul rax, r12, WIN_ENTRY_SZ
-    mov r13, [windows_tbl + rax + 8]    ; win.workspace_id
-    mov r14, [windows_tbl + rax + 16]   ; ww
-    mov r15, [windows_tbl + rax + 24]   ; hh
-    cmp r13, 0
-    jl .win_next
-
-    ; Find active workspace with id == r13
-    xor rbx, rbx
+    xor rbx, rbx                ; ws index
 .ws_loop:
     cmp rbx, [ws_count]
-    jge .win_next
+    jge .no
     imul rcx, rbx, WS_ENTRY_SZ
-    cmp [workspaces_tbl + rcx], r13
-    jne .ws_next
     cmp qword [workspaces_tbl + rcx + 8], 0
-    je .win_next                ; not active
+    je .ws_next                 ; inactive workspace
 
-    ; Active workspace found! Check matching output (or all outputs if name empty/missing)
-    lea rdi, [workspaces_tbl + rcx + 16]
-    xor r8, r8                  ; matched_named_output = 0
-    xor r9, r9                  ; out index
+    mov r13, [workspaces_tbl + rcx]     ; active ws_id
+    lea r12, [workspaces_tbl + rcx + 16] ; output name
+
+    ; Find matching named output
+    xor r8, r8                  ; found_named = 0
+    xor r9, r9
 .out_named:
     cmp r9, [out_count]
     jge .check_fallback_all
     imul r10, r9, OUT_ENTRY_SZ
+    mov rdi, r12
     lea rsi, [outputs_tbl + r10]
-    push rdi
     push r8
     push r9
     push r10
@@ -1805,61 +2003,43 @@ is_covering:
     pop r10
     pop r9
     pop r8
-    pop rdi
     test eax, eax
     jnz .out_named_next
     mov r8, 1
-    ; Compare |r14 - ow| <= SIZE_SLACK && |r15 - oh| <= SIZE_SLACK
-    mov rax, r14
-    sub rax, [outputs_tbl + r10 + 32]
-    cqo
-    xor rax, rdx
-    sub rax, rdx
-    cmp rax, SIZE_SLACK
-    jg .out_named_next
-    mov rax, r15
-    sub rax, [outputs_tbl + r10 + 40]
-    cqo
-    xor rax, rdx
-    sub rax, rdx
-    cmp rax, SIZE_SLACK
-    jle .yes
+    mov r14, [outputs_tbl + r10 + 32]
+    mov r15, [outputs_tbl + r10 + 40]
+    push r8
+    push r9
+    call scan_windows_avx512
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .yes
 .out_named_next:
     inc r9
     jmp .out_named
 
 .check_fallback_all:
     test r8, r8
-    jnz .win_next               ; named output existed and didn't match
+    jnz .ws_next
     xor r9, r9
 .out_all:
     cmp r9, [out_count]
-    jge .win_next
+    jge .ws_next
     imul r10, r9, OUT_ENTRY_SZ
-    mov rax, r14
-    sub rax, [outputs_tbl + r10 + 32]
-    cqo
-    xor rax, rdx
-    sub rax, rdx
-    cmp rax, SIZE_SLACK
-    jg .out_all_next
-    mov rax, r15
-    sub rax, [outputs_tbl + r10 + 40]
-    cqo
-    xor rax, rdx
-    sub rax, rdx
-    cmp rax, SIZE_SLACK
-    jle .yes
-.out_all_next:
+    mov r14, [outputs_tbl + r10 + 32]
+    mov r15, [outputs_tbl + r10 + 40]
+    push r9
+    call scan_windows_avx512
+    pop r9
+    test eax, eax
+    jnz .yes
     inc r9
     jmp .out_all
 
 .ws_next:
     inc rbx
     jmp .ws_loop
-.win_next:
-    inc r12
-    jmp .win_loop
 
 .yes:
     mov eax, 1
@@ -2019,11 +2199,11 @@ hyst_update:
     cmp rbx, [hyst_pending]
     je .do_poll
     mov [hyst_pending], rbx
+    ; Branchless delay selection (cmovnz)
     mov rax, OFF_DELAY_MS
+    mov rcx, ON_DELAY_MS
     test rbx, rbx
-    jz .set_dl
-    mov rax, ON_DELAY_MS
-.set_dl:
+    cmovnz rax, rcx
     add rax, r8
     mov [hyst_deadline], rax
 .do_poll:
@@ -2047,20 +2227,37 @@ hyst_poll_at:
     ret
 
 ; ---------------------------------------------------------------------------
-; One-shot snapshot mode
+; One-shot snapshot mode: Single-Socket Pipelined IPC (3 requests in 1 write!)
 ; ---------------------------------------------------------------------------
 run_oneshot:
-    call refresh_outputs
-
-    ; Fetch Workspaces
-    lea rsi, [req_workspaces]
-    mov rdx, req_workspaces_len
+    lea rsi, [req_snapshot_batch]
+    mov rdx, req_snapshot_len
     call niri_rpc
     test rax, rax
-    jle .do_win
-    lea rsi, [rpc_buf]
-    lea r8, [rpc_buf + rax]
-    ; Unwrap {"Ok":{"Workspaces":[...]}}
+    jle .decide
+    lea r12, [rpc_buf]          ; cur line start
+    lea r13, [rpc_buf + rax]    ; total end
+
+    ; Line 0: {"Ok":{"Outputs":{...}}}
+    mov rdi, r12
+    mov rsi, r13
+    call find_newline_avx512
+    mov r14, rax                ; line 0 end
+    mov rsi, r12
+    mov r8, r14
+    call parse_outputs_buf
+
+    lea r12, [r14 + 1]
+    cmp r12, r13
+    jge .decide
+
+    ; Line 1: {"Ok":{"Workspaces":[...]}}
+    mov rdi, r12
+    mov rsi, r13
+    call find_newline_avx512
+    mov r14, rax
+    mov rsi, r12
+    mov r8, r14
     mov dl, '{'
     call json_expect_char
     lea rdi, [tmp_key]
@@ -2077,14 +2274,16 @@ run_oneshot:
     call json_expect_char
     call parse_workspaces_array
 
-.do_win:
-    lea rsi, [req_windows]
-    mov rdx, req_windows_len
-    call niri_rpc
-    test rax, rax
-    jle .decide
-    lea rsi, [rpc_buf]
-    lea r8, [rpc_buf + rax]
+    lea r12, [r14 + 1]
+    cmp r12, r13
+    jge .decide
+
+    ; Line 2: {"Ok":{"Windows":[...]}}
+    mov rdi, r12
+    mov rsi, r13
+    call find_newline_avx512
+    mov rsi, r12
+    mov r8, rax
     mov dl, '{'
     call json_expect_char
     lea rdi, [tmp_key]
@@ -2147,17 +2346,16 @@ run_watch:
     call write_all
 
 .poll_loop:
-    ; Compute poll timeout (ms): -1 if pending == -1, else max(0, deadline - now)
+    ; Compute poll timeout (ms): -1 if pending == -1, else branchless max(0, deadline - now)
     mov rdx, -1
     cmp qword [hyst_pending], -1
     je .do_poll
     call now_ms
     mov rcx, [hyst_deadline]
     sub rcx, rax
-    jns .pos_to
-    xor ecx, ecx
-.pos_to:
-    mov rdx, rcx
+    xor edx, edx
+    test rcx, rcx
+    cmovns rdx, rcx
 
 .do_poll:
     mov [pollfd_buf], r12d
@@ -2186,17 +2384,20 @@ run_watch:
     add r13, rax
     mov [stream_len], r13
 
-    ; Process all complete '\n'-delimited lines
+    ; Process all complete '\n'-delimited lines via AVX-512BW 64-byte scanner
     xor r14, r14                ; line start offset
 .line_scan:
-    mov r15, r14
-.find_nl:
-    cmp r15, r13
+    cmp r14, r13
     jge .lines_done
-    cmp byte [stream_buf + r15], 10
-    je .got_line
-    inc r15
-    jmp .find_nl
+    lea rdi, [stream_buf + r14]
+    lea rsi, [stream_buf + r13]
+    call find_newline_avx512
+    lea rcx, [stream_buf + r13]
+    cmp rax, rcx
+    jge .lines_done
+    lea rcx, [stream_buf]
+    mov r15, rax
+    sub r15, rcx                ; r15 = offset of '\n'
 
 .got_line:
     lea rsi, [stream_buf + r14]

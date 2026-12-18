@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -eu
+export LC_ALL=C
+
+NODE_ID=$(pw-cli ls Node | awk '
+  /id [0-9]+,/ { id = $2; gsub(/,/, "", id) }
+  /alsa_output\.usb-.*FIIO_JD10/ { print id; exit }
+')
+
+if [ -z "$NODE_ID" ]; then
+  echo "error: FIIO JD10 ALSA sink not found in PipeWire. Are the headphones plugged in?" >&2
+  exit 1
+fi
+
+STATE_FILE="${HOME}/.cache/jd10-mode"
+CMD="${1:-status}"
+
+case "$CMD" in
+  stock|0) MODE="0.0"; MODE_NAME="stock"; LABEL="Stock (Bypass -> pure FiiO JD10 factory DSP)" ;;
+  hifi|1)  MODE="1.0"; MODE_NAME="hifi";  LABEL="Hi-Fi (Harman/Balanced PEQ + subtle BS2B 35% + Limiter)" ;;
+  stage|2) MODE="2.0"; MODE_NAME="stage"; LABEL="Stage (Wide 3D BS2B 80% + 0.22ms ITD + Air)" ;;
+  bass|3)  MODE="3.0"; MODE_NAME="bass";  LABEL="Bass+ (Punchy +4.8dB Sub-Bass + De-mud + Limiter)" ;;
+  status)
+    CUR_MODE=$(cat "$STATE_FILE" 2>/dev/null || echo "hifi (default)")
+    VOL=$(wpctl get-volume "$NODE_ID" 2>/dev/null || echo "unknown")
+    LOADED="no"
+    for p in $(pgrep -x pipewire 2>/dev/null || true); do
+      if grep -q "libjd10_hifi_ladspa.so" "/proc/$p/maps" 2>/dev/null; then
+        LOADED="yes (inline AVX-512 v3 in PID $p)"
+        break
+      fi
+    done
+    echo "FiiO JD10 Node ID : $NODE_ID (single hardware stream)"
+    echo "Active DSP Mode   : $CUR_MODE"
+    echo "AVX-512 DSP Loaded: $LOADED"
+    echo "Hardware Volume   : $VOL"
+    exit 0
+    ;;
+  *)
+    echo "Usage: jd10-mode <hifi|stage|bass|stock|status> [crossfeed_0_100]"
+    exit 1
+    ;;
+esac
+
+XFEED="-1.0"
+if [ -n "${2:-}" ]; then
+  XFEED="${2}.0"
+fi
+
+GRAPH="{ nodes = [ { type = ladspa name = jd10_hifi plugin = libjd10_hifi_ladspa label = jd10_hifi_stereo control = { \"Mode\" = ${MODE} \"Crossfeed\" = ${XFEED} } } ] inputs = [ \"jd10_hifi:Input L\" \"jd10_hifi:Input R\" ] outputs = [ \"jd10_hifi:Output L\" \"jd10_hifi:Output R\" ] }"
+pw-cli set-param "$NODE_ID" Props "{ params = [ \"audioconvert.filter-graph.0\" \"${GRAPH//\"/\\\"}\" ] }" >/dev/null
+
+mkdir -p "$(dirname "$STATE_FILE")"
+if [ -n "${2:-}" ]; then
+  echo "${MODE_NAME} (Crossfeed=${2}%)" > "$STATE_FILE"
+  echo "FiiO JD10 Hi-Fi -> $LABEL (Crossfeed=${2}%)"
+else
+  echo "${MODE_NAME}" > "$STATE_FILE"
+  echo "FiiO JD10 Hi-Fi -> $LABEL"
+fi

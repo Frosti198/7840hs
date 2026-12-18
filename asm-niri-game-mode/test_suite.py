@@ -41,18 +41,20 @@ def test_oneshot_and_dry_run():
                     conn, _ = srv.accept()
                 except TimeoutError:
                     continue
-                req = conn.recv(4096).decode()
-                if req == '"Outputs"\n':
-                    conn.sendall(b'{"Ok":{"Outputs":{"eDP-1":{"name":"eDP-1","logical":{"width":1920,"height":1200}}}}}\n')
-                elif req == '"Workspaces"\n':
-                    conn.sendall(b'{"Ok":{"Workspaces":[{"id":2,"output":"eDP-1","is_active":true}]}}\n')
-                elif req == '"Windows"\n':
-                    w, h = state["ww"], state["hh"]
-                    msg = f'{{"Ok":{{"Windows":[{{"id":10,"title":"Game \\"quote\\" {{}}","workspace_id":2,"layout":{{"window_size":[{w},{h}]}}}}]}}}}\n'
-                    conn.sendall(msg.encode())
-                elif "LoadConfigFile" in req:
-                    reloads.append(req)
-                    conn.sendall(b'{"Ok":"Handled"}\n')
+                raw = conn.recv(4096).decode()
+                for line in raw.splitlines():
+                    req = line + "\n"
+                    if req == '"Outputs"\n':
+                        conn.sendall(b'{"Ok":{"Outputs":{"eDP-1":{"name":"eDP-1","logical":{"width":1920,"height":1200}}}}}\n')
+                    elif req == '"Workspaces"\n':
+                        conn.sendall(b'{"Ok":{"Workspaces":[{"id":2,"output":"eDP-1","is_active":true}]}}\n')
+                    elif req == '"Windows"\n':
+                        w, h = state["ww"], state["hh"]
+                        msg = f'{{"Ok":{{"Windows":[{{"id":10,"title":"Game \\"quote\\" {{}} ' + ('x' * 80) + f'","workspace_id":2,"layout":{{"window_size":[{w},{h}]}}}}]}}}}\n'
+                        conn.sendall(msg.encode())
+                    elif "LoadConfigFile" in req:
+                        reloads.append(req)
+                        conn.sendall(b'{"Ok":"Handled"}\n')
                 conn.close()
 
         t = threading.Thread(target=serve, daemon=True)
