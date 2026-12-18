@@ -26,6 +26,7 @@
 | `max-opt-bench/` | Бенчмарк максимальных оптимизаций (`-O3 -march=native -ffast-math`, Rust LTO) vs ручной AVX-512 NASM | `C23` / `Rust` / `x86-64 NASM` |
 | `noctalia-plugins/` | Локальный плагин `wifi-dns-inspector` для Noctalia Shell | `Luau` / `TOML` |
 | `radeon-780m-suite/` | Патчи Mesa 27.0 RDNA3 (`gfx1103`), ядерный драйвер `phoenix_smu_pmf` и A/B бенчмарки | `C` / `Mesa` / `DKMS` |
+| `rocm-rdna3-gemm/` | Кастомные HIP/RDNA 3 `gfx1103` WMMA GEMM (`4.62 TFLOPS` FP16 = `2.76×–3.94×` быстрее `rocBLAS`, `8.07 TOPS` INT8) + Wave32 Dual-Issue (`2.01×`/такт) + телеметрия `GFLOPS/W` | `HIP` / `RDNA3 ISA` / `rocBLAS` |
 | `ytm-spt/` | Форк `ytmusic-tui` с 5-панельным дизайном `spotify-tui` (`spt`) и оптимизацией (`6.7 МБ`, `10` потоков, `0.00%` idle CPU) | `Rust` (`ratatui` + `libmpv2`) |
 | `zen-yt-av1/` | CSP-immune WebExtension v2.6.0 для принудительного аппаратного AV1 на YouTube в Zen Browser / Gecko | `JS` (`WebExtension`) |
 | `zram-bench-opt/` | AVX-512 byte-shuffle бенчмарк (`zstd`/`lz4`) и multi-compressor настройка ZRAM | `x86-64 NASM` + `C` |
