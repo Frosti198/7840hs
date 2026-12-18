@@ -40,6 +40,8 @@ jd10-hifi/test_jd10_hifi
 jd10-hifi/*.so
 max-opt-bench/bench_runner
 rocm-rdna3-gemm/rdna3_gemm_bench
+rocm-rdna3-gemm/test_preload
+rocm-rdna3-gemm/*.so
 rocm-rdna3-gemm/*.s
 rocm-rdna3-gemm/*.hsaco
 ytm-spt/target/

@@ -4,14 +4,31 @@ ARCH    := gfx1103
 CXXFLAGS := --offload-arch=$(ARCH) -O3 -std=c++20 -Wall -Wextra
 LDFLAGS  := -L/opt/rocm/lib -lrocblas -lpthread
 
-TARGET := rdna3_gemm_bench
+TARGET   := rdna3_gemm_bench
+SHIM_SO  := librocblas_780m_wmma.so
+TEST_BIN := test_preload
+LIB_DST  := $(HOME)/.local/lib/$(SHIM_SO)
+BIN_DST  := $(HOME)/.local/bin/rocm-780m-fast
 
-.PHONY: all isa run clean
+.PHONY: all isa run install clean
 
-all: $(TARGET)
+all: $(TARGET) $(SHIM_SO) $(TEST_BIN)
 
 $(TARGET): bench_main.cpp kernels_wmma.hpp telemetry.hpp
 	$(HIPCC) $(CXXFLAGS) bench_main.cpp -o $@ $(LDFLAGS)
+
+$(SHIM_SO): rocblas_780m_preload.cpp preload_kernels.hpp
+	$(HIPCC) $(CXXFLAGS) -fPIC -shared rocblas_780m_preload.cpp -o $@ -ldl
+
+$(TEST_BIN): test_preload.cpp
+	$(HIPCC) $(CXXFLAGS) test_preload.cpp -o $@ $(LDFLAGS)
+
+install: $(SHIM_SO)
+	install -Dm755 $(SHIM_SO) $(LIB_DST)
+	@mkdir -p $(dir $(BIN_DST))
+	@printf '#!/usr/bin/env bash\nexport LD_PRELOAD="%s$${LD_PRELOAD:+:$$LD_PRELOAD}"\nexec "$$@"\n' "$(LIB_DST)" > $(BIN_DST)
+	@chmod 755 $(BIN_DST)
+	@echo "Installed $(LIB_DST) and $(BIN_DST)"
 
 isa: bench_main.cpp kernels_wmma.hpp
 	$(HIPCC) --offload-arch=$(ARCH) -O3 -std=c++20 --genco -x hip -c bench_main.cpp -o kernels_$(ARCH).hsaco 2>/dev/null || \
@@ -31,4 +48,4 @@ run: $(TARGET)
 	./$(TARGET)
 
 clean:
-	rm -f $(TARGET) kernels_$(ARCH).s kernels_$(ARCH).hsaco
+	rm -f $(TARGET) $(SHIM_SO) $(TEST_BIN) kernels_$(ARCH).s kernels_$(ARCH).hsaco
