@@ -4,6 +4,7 @@ NATIVE_DIRS := \
 	asm-fetch \
 	asm-grep \
 	asm-ls \
+	asm-menu \
 	asm-niri-game-mode \
 	asm-niri-msg \
 	asm-noctalia-msg \

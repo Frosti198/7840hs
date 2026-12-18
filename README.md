@@ -11,6 +11,7 @@
 | `asm-fetch/` | Быстрый системный информер с `AVX-512BW` парсингом `/proc/meminfo` | `x86-64 NASM` (`0` `.so`) |
 | `asm-grep/` | Статический рекурсивный `grep` на `AVX-512BW` (`8.5 КБ`, `0` `.so`, до `7.19 GiB/s`, `2.13×` быстрее `ripgrep` на обходе дерева) | `x86-64 NASM` (`0` `.so`) |
 | `asm-ls/` | Нативная статическая замена `ls` на прямых сисколах `getdents64` (`4.2 КБ`, `0` `.so`) | `x86-64 NASM` (`0` `.so`) |
+| `asm-menu/` | Нативное Wayland-меню (`zwlr_layer_shell_v1` + `wl_shm` + `wl_keyboard` + `AVX-512` рендерер + 8×16 ASCII/Кириллица, `7.5 КБ`, `0` `.so`) | `x86-64 NASM` (`0` `.so`) |
 | `asm-niri-game-mode/` | Нативный демон и one-shot клиент игрового режима Niri (`7.7 КБ`, `44 КБ` RAM в `--watch` vs `30.7 МБ` Python, `107.6×` быстрее) | `x86-64 NASM` (`0` `.so`) |
 | `asm-niri-msg/` | Прямой UNIX-сокет клиент `$NIRI_SOCKET` с прозрачным `execve`-fallback (`3.6 КБ`, `0.50 мс` P50, `29.5×` быстрее `niri msg`) | `x86-64 NASM` (`0` `.so`) |
 | `asm-noctalia-msg/` | Минималистичный статический IPC-клиент для сокета Noctalia Shell (`~0.19 ms` P50) | `x86-64 NASM` (`0` `.so`) |

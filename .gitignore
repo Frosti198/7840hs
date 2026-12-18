@@ -14,6 +14,8 @@ asm-fetch/bench_fetch
 asm-grep/asm-grep
 asm-ls/asm-ls
 asm-ls/bench_ls
+asm-menu/asm-menu
+asm-menu/font_data.inc
 asm-niri-game-mode/niri-game-mode
 asm-niri-game-mode/bench_game_mode
 asm-niri-game-mode/bench_soa_vs_aos
