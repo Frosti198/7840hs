@@ -48,21 +48,21 @@ default rel
 %define ID_LAYER_SURFACE  11
 %define ID_KEYBOARD       12
 
-; --- UI geometry & Fuzzel-inspired Nord Dark premultiplied ARGB8888 palette ---
-%define WIN_W             680
+; --- UI geometry (2x HiDPI physical pixels, wl_surface.set_buffer_scale(2)) ---
+; Logical size: 640 x (win_h / 2) -> razor-sharp on 2880x1800 HiDPI!
+%define WIN_W             1280
 %define MAX_VIS_ROWS      10
-%define PAD_X             32
-%define PAD_TOP           20
-%define PAD_BOT           20
-%define PROMPT_H          30
-%define INNER_PAD         12
+%define PAD_X             56
+%define PAD_TOP           36
+%define PAD_BOT           36
+%define PROMPT_H          52
+%define INNER_PAD         16
 %define LIST_Y            (PAD_TOP + PROMPT_H + INNER_PAD)
-%define ROW_H             34
-%define CARD_R            12
-%define SEL_R             6
+%define ROW_H             56
+%define CARD_R            24
+%define SEL_R             12
 
-; Wayland ARGB8888 is premultiplied alpha!
-; BG = #2E3440 @ 90% alpha (0xE6) -> premult R=0x29, G=0x2F, B=0x3A
+; Wayland ARGB8888 premultiplied alpha (Nord Dark @ 90% opacity)
 %define COL_BG            0xE6292F3A
 %define COL_BORDER        0xFF4C566A
 %define COL_SEL_BG        0xFF434C5E
@@ -910,13 +910,20 @@ wl_bind_and_setup:
     mov     dword [rdi + rbx + 36], 0          ; NUL + 3 pad bytes
     add     ebx, 40
 
-    ; zwlr_layer_surface_v1.set_size(WIN_W, win_h) [16 bytes]
+    ; zwlr_layer_surface_v1.set_size(WIN_W/2, win_h/2) [logical size @ scale=2] [16 bytes]
     mov     dword [rdi + rbx + 0], ID_LAYER_SURFACE
     mov     dword [rdi + rbx + 4], (16 << 16) | 0
-    mov     dword [rdi + rbx + 8], WIN_W
+    mov     dword [rdi + rbx + 8], WIN_W / 2
     mov     eax, [win_h]
+    shr     eax, 1
     mov     dword [rdi + rbx + 12], eax
     add     ebx, 16
+
+    ; wl_surface.set_buffer_scale(2) [opcode 8, 12 bytes]
+    mov     dword [rdi + rbx + 0], ID_SURFACE
+    mov     dword [rdi + rbx + 4], (12 << 16) | 8
+    mov     dword [rdi + rbx + 8], 2
+    add     ebx, 12
 
     ; zwlr_layer_surface_v1.set_anchor(0 = center) [12 bytes]
     mov     dword [rdi + rbx + 0], ID_LAYER_SURFACE
@@ -1493,17 +1500,24 @@ draw_glyph_aa:
     mov     r15d, r8d
     and     r15d, 0xFF
 
-    xor     r11d, r11d              ; row = 0..GLYPH_H-1
-.gy_lp:
-    cmp     r11d, GLYPH_H
-    jge     .g_done
+    ; Precompute starting framebuffer pointer and max_rows = min(GLYPH_H, win_h - y)
+    mov     eax, [win_h]
+    sub     eax, esi
+    jle     .g_done
+    cmp     eax, GLYPH_H
+    jle     .rows_clamped
+    mov     eax, GLYPH_H
+.rows_clamped:
+    push    rax                     ; [rsp] = max_rows
     mov     eax, esi
-    add     eax, r11d
-    cmp     eax, [win_h]
-    jge     .g_done
     imul    eax, WIN_W
     add     eax, edi
     lea     r12, [r10 + rax*4]      ; dst row ptr
+
+    xor     r11d, r11d              ; row = 0..max_rows-1
+.gy_lp:
+    cmp     r11d, [rsp]
+    jge     .g_done_pop
 
     xor     ebx, ebx                ; col = 0..GLYPH_W-1
 .gx_lp:
@@ -1519,55 +1533,58 @@ draw_glyph_aa:
     jmp     .gx_next
 
 .gx_blend:
-    mov     eax, dword [r12 + rbx*4] ; bg ARGB
+    mov     eax, dword [r12 + rbx*4] ; bg ARGB (keep in eax across R/G/B)
     mov     ebp, 255
     sub     ebp, ecx                ; inv_a = 255 - a
 
-    ; Keep max(bg_alpha, 0xE6) -> 0xFF for crisp glyph pixels
+    ; Preserve bg alpha (or boost softly by glyph coverage: outA = bgA + ((255-bgA)*a)>>8)
+    mov     edx, eax
+    shr     edx, 24                 ; bgA
+    mov     esi, 255
+    sub     esi, edx
+    imul    esi, ecx
+    shr     esi, 8
+    add     edx, esi
+    shl     edx, 24
+    push    rdx                     ; [rsp] = outA << 24
+
     ; R = (fgR*a + bgR*inv_a + 128) >> 8
     mov     edx, eax
     shr     edx, 16
     and     edx, 0xFF
     imul    edx, ebp
-    push    rax
-    mov     eax, r13d
-    imul    eax, ecx
-    add     eax, edx
-    add     eax, 128
-    shr     eax, 8
-    shl     eax, 16
-    or      eax, 0xFF000000         ; opaque alpha on blended text
-    mov     edx, eax                ; acc = A|R
-    pop     rax
+    mov     esi, r13d
+    imul    esi, ecx
+    add     esi, edx
+    add     esi, 128
+    shr     esi, 8
+    shl     esi, 16
+    or      [rsp], rsi
 
-    ; G
-    push    rdx
+    ; G = (fgG*a + bgG*inv_a + 128) >> 8
     mov     edx, eax
     shr     edx, 8
     and     edx, 0xFF
     imul    edx, ebp
-    push    rax
-    mov     eax, r14d
-    imul    eax, ecx
-    add     eax, edx
-    add     eax, 128
-    shr     eax, 8
-    shl     eax, 8
-    pop     rax
-    pop     rdx
-    or      edx, eax
+    mov     esi, r14d
+    imul    esi, ecx
+    add     esi, edx
+    add     esi, 128
+    shr     esi, 8
+    shl     esi, 8
+    or      [rsp], rsi
 
-    ; B
-    and     eax, 0xFF
-    imul    eax, ebp
-    push    rdx
-    mov     edx, r15d
-    imul    edx, ecx
-    add     eax, edx
-    add     eax, 128
-    shr     eax, 8
+    ; B = (fgB*a + bgB*inv_a + 128) >> 8
+    mov     edx, eax
+    and     edx, 0xFF
+    imul    edx, ebp
+    mov     esi, r15d
+    imul    esi, ecx
+    add     esi, edx
+    add     esi, 128
+    shr     esi, 8
     pop     rdx
-    or      edx, eax
+    or      edx, esi
 
     mov     dword [r12 + rbx*4], edx
 
@@ -1576,9 +1593,12 @@ draw_glyph_aa:
     jmp     .gx_lp
 
 .gy_next:
+    add     r12, WIN_W * 4
     inc     r11d
     jmp     .gy_lp
 
+.g_done_pop:
+    pop     rax
 .g_done:
     pop     r15
     pop     r14
@@ -1705,13 +1725,13 @@ render_and_present:
     mov     r10d, CARD_R
     call    fill_rounded_rect
 
-    ; 2. Clean fuzzel-style prompt line at top (no heavy header box)
+    ; 2. Clean fuzzel-style prompt line at top (2x HiDPI coordinates)
     mov     rdi, [prompt_ptr]
     call    str_len
     mov     esi, eax
     mov     rdi, [prompt_ptr]
     mov     edx, PAD_X
-    mov     ecx, PAD_TOP + 4
+    mov     ecx, PAD_TOP + 8
     mov     r8d, COL_PROMPT
     mov     r9d, WIN_W - PAD_X
     call    draw_utf8_text
@@ -1722,18 +1742,18 @@ render_and_present:
     jz      .draw_cursor
     lea     rdi, [query_buf]
     mov     edx, r12d
-    mov     ecx, PAD_TOP + 4
+    mov     ecx, PAD_TOP + 8
     mov     r8d, COL_TEXT_SEL
-    mov     r9d, WIN_W - PAD_X - 4
+    mov     r9d, WIN_W - PAD_X - 8
     call    draw_utf8_text
     mov     r12d, eax
 
 .draw_cursor:
-    ; Sleek 2px vertical bar cursor (like fuzzel)
+    ; Crisp 3px (1.5 logical px) vertical bar cursor (like fuzzel)
     mov     edi, r12d
-    mov     esi, PAD_TOP + 5
-    mov     edx, 2
-    mov     ecx, 19
+    mov     esi, PAD_TOP + 9
+    mov     edx, 3
+    mov     ecx, 34
     mov     r8d, COL_ACCENT
     call    fill_rect
 
@@ -1744,7 +1764,7 @@ render_and_present:
     lea     rdi, [str_empty_msg]
     mov     esi, 12
     mov     edx, PAD_X
-    mov     ecx, LIST_Y + 7
+    mov     ecx, LIST_Y + 10
     mov     r8d, COL_DIM
     mov     r9d, WIN_W - PAD_X
     call    draw_utf8_text
@@ -1776,12 +1796,12 @@ render_and_present:
     cmp     eax, [sel_idx]
     jne     .row_normal
 
-    ; Fuzzel-style clean rounded selection highlight pill (r=6)
+    ; Fuzzel-style clean rounded selection highlight pill (r=12 @ 2x)
     push    rax
-    mov     edi, PAD_X - 10
+    mov     edi, PAD_X - 18
     mov     esi, ebx
-    mov     edx, WIN_W - 2 * (PAD_X - 10)
-    mov     ecx, ROW_H - 2
+    mov     edx, WIN_W - 2 * (PAD_X - 18)
+    mov     ecx, ROW_H - 4
     mov     r8d, COL_SEL_BG
     xor     r9d, r9d
     mov     r10d, SEL_R
@@ -1797,7 +1817,7 @@ render_and_present:
     mov     rdi, [item_ptrs + rcx*8]
     mov     esi, [item_lens + rcx*4]
     mov     edx, PAD_X
-    lea     ecx, [ebx + 6]
+    lea     ecx, [ebx + 10]
     mov     r9d, WIN_W - PAD_X
     call    draw_utf8_text
 
