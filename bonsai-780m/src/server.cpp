@@ -659,16 +659,44 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
     std::string hdrs = raw.substr(line_end + 2, hdr_end - (line_end + 2));
     std::string hdrs_low = hdrs;
     for (char& c : hdrs_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool is_chunked = (hdrs_low.find("transfer-encoding: chunked") != std::string::npos);
     size_t cl_pos = hdrs_low.find("content-length:");
     if (cl_pos != std::string::npos) {
         content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl_pos + 15, nullptr, 10));
     }
 
     body = raw.substr(hdr_end + 4);
-    while (body.size() < content_len) {
-        ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
-        if (n <= 0) break;
-        body.append(buf, static_cast<size_t>(n));
+    if (is_chunked) {
+        std::string decoded;
+        std::string pending = std::move(body);
+        while (true) {
+            size_t crlf = pending.find("\r\n");
+            while (crlf == std::string::npos) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                pending.append(buf, static_cast<size_t>(n));
+                crlf = pending.find("\r\n");
+            }
+            if (crlf == std::string::npos) break;
+            size_t chunk_sz = static_cast<size_t>(std::strtoull(pending.c_str(), nullptr, 16));
+            pending.erase(0, crlf + 2);
+            if (chunk_sz == 0) break;
+            while (pending.size() < chunk_sz + 2) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                pending.append(buf, static_cast<size_t>(n));
+            }
+            if (pending.size() < chunk_sz) break;
+            decoded.append(pending.data(), chunk_sz);
+            pending.erase(0, std::min(pending.size(), chunk_sz + 2));
+        }
+        body = std::move(decoded);
+    } else {
+        while (body.size() < content_len) {
+            ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
+            if (n <= 0) break;
+            body.append(buf, static_cast<size_t>(n));
+        }
     }
     return true;
 }
@@ -728,6 +756,8 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
         }
         int nodelay = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        timeval rcv_to{15, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
 
         std::string method, path, body;
         if (!read_http_request(cfd, method, path, body)) {
@@ -853,6 +883,10 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             }
 
             const int32_t new_prompt_n = static_cast<int32_t>(prompt_ids.size() - reuse_n);
+            std::fprintf(stderr, "[req #%llu] START pp=%d (total=%zu, reused=%zu, stream=%d, think=%d)\n",
+                         static_cast<unsigned long long>(req_counter), new_prompt_n, prompt_ids.size(),
+                         reuse_n, stream ? 1 : 0, enable_thinking ? 1 : 0);
+            std::fflush(stderr);
             std::string err;
             std::mt19937_64 rng(sp.seed ^ (req_counter * 0x9e3779b97f4a7c15ULL));
 

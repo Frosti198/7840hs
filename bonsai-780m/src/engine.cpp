@@ -221,7 +221,70 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     }
 
     // ------------------------------------------------------------------------
-    // 2. Map/Upload weights to GPU
+    // 2. Allocate device-resident signs, KV/GDN states & scratch in VRAM FIRST
+    //    (before hipHostRegister pins 5.79 GiB of system RAM, preventing TTM
+    //    memory-reclaim stalls on 12 GiB APU systems).
+    // ------------------------------------------------------------------------
+    if (meta_.hadamard.enabled) {
+        for (const auto& kv : meta_.hadamard.signs) {
+            float* d_s = nullptr;
+            const size_t bytes = kv.second.size() * sizeof(float);
+            if (!check_hip(hipMalloc(&d_s, bytes), "hipMalloc(hadamard_signs)", err)) return false;
+            if (!check_hip(hipMemcpy(d_s, kv.second.data(), bytes, hipMemcpyHostToDevice),
+                           "hipMemcpy(hadamard_signs)", err)) {
+                (void)hipFree(d_s);
+                return false;
+            }
+            d_signs_[kv.first] = d_s;
+        }
+    }
+
+    const size_t kv_layer_elems = static_cast<size_t>(max_ctx_) * meta_.n_head_kv * meta_.head_dim;
+    const size_t kv_total_bytes = static_cast<size_t>(n_fa_layers_) * kv_layer_elems * sizeof(uint16_t);
+    if (!check_hip(hipMalloc(&d_k_cache_, kv_total_bytes), "hipMalloc(k_cache)", err)) return false;
+    if (!check_hip(hipMalloc(&d_v_cache_, kv_total_bytes), "hipMalloc(v_cache)", err)) return false;
+
+    const size_t ssm_layer_elems  = static_cast<size_t>(meta_.ssm_dt_rank) * meta_.ssm_state_size * meta_.ssm_state_size;
+    const size_t ssm_total_bytes  = static_cast<size_t>(n_gdn_layers_) * ssm_layer_elems * sizeof(float);
+    const size_t conv_layer_elems = static_cast<size_t>(meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
+    const size_t conv_total_bytes = static_cast<size_t>(n_gdn_layers_) * conv_layer_elems * sizeof(float);
+    if (!check_hip(hipMalloc(&d_ssm_state_, ssm_total_bytes), "hipMalloc(ssm_state)", err)) return false;
+    if (!check_hip(hipMalloc(&d_conv_state_, conv_total_bytes), "hipMalloc(conv_state)", err)) return false;
+    if (!check_hip(hipMalloc(&d_pos_, sizeof(int32_t)), "hipMalloc(d_pos)", err)) return false;
+
+    const size_t M = static_cast<size_t>(prefill_chunk_);
+    const size_t n_embd    = meta_.n_embd;
+    const size_t n_ff      = meta_.n_ff;
+    const size_t q_dim     = static_cast<size_t>(meta_.n_head) * meta_.head_dim;
+    const size_t kv_dim    = static_cast<size_t>(meta_.n_head_kv) * meta_.head_dim;
+    const size_t conv_dim  = meta_.ssm_conv_dim();
+    const size_t ssm_inner = meta_.ssm_inner_size;
+    const size_t nv        = meta_.ssm_dt_rank;
+
+    const size_t buf_a_cols = std::max({n_ff, 2 * q_dim, conv_dim});
+    const size_t buf_b_cols = std::max({n_ff, q_dim + 2 * kv_dim, conv_dim + 2 * nv});
+    const size_t buf_c_cols = 2 * std::max(q_dim, ssm_inner);
+    const size_t buf_d_cols = std::max(q_dim, ssm_inner);
+    const int    max_K      = static_cast<int>(std::max({n_embd, n_ff, q_dim, ssm_inner}));
+    const size_t q8_bytes   = ptq1_matmul_scratch_bytes(prefill_chunk_, max_K);
+    const size_t q8_act_sz  = q8_act_blocks_bytes(max_K);
+
+    if (!check_hip(hipMalloc(&d_x_,          M * n_embd * sizeof(float)),     "hipMalloc(d_x)", err)) return false;
+    if (!check_hip(hipMalloc(&d_norm_,       M * n_embd * sizeof(float)),     "hipMalloc(d_norm)", err)) return false;
+    if (!check_hip(hipMalloc(&d_norm_h_,     M * n_embd * sizeof(float)),     "hipMalloc(d_norm_h)", err)) return false;
+    if (!check_hip(hipMalloc(&d_proj_,       M * n_embd * sizeof(float)),     "hipMalloc(d_proj)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_a_,      M * buf_a_cols * sizeof(float)), "hipMalloc(d_buf_a)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_b_,      M * buf_b_cols * sizeof(float)), "hipMalloc(d_buf_b)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_c_,      M * buf_c_cols * sizeof(float)), "hipMalloc(d_buf_c)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_d_,      M * buf_d_cols * sizeof(float)), "hipMalloc(d_buf_d)", err)) return false;
+    if (!check_hip(hipMalloc(&d_scratch_q8_, q8_bytes),                       "hipMalloc(d_scratch_q8)", err)) return false;
+    if (!check_hip(hipMalloc(&d_q8_act_,     q8_act_sz),                      "hipMalloc(d_q8_act)", err)) return false;
+    if (!check_hip(hipMalloc(&d_logits_,     static_cast<size_t>(meta_.n_vocab) * sizeof(float)), "hipMalloc(d_logits)", err)) return false;
+    if (!check_hip(hipMalloc(&d_tokens_,     M * sizeof(int32_t)),            "hipMalloc(d_tokens)", err)) return false;
+    if (!check_hip(hipMalloc(&d_argmax_,     sizeof(int32_t)),                "hipMalloc(d_argmax)", err)) return false;
+
+    // ------------------------------------------------------------------------
+    // 3. Map/Upload weights to GPU
     //    Default: Zero-copy hipHostRegister on mmap (96.75 GB/s = 99% of hipMalloc,
     //    0 RAM duplication). Optional/fallback: hipMalloc arena + MADV_DONTNEED.
     // ------------------------------------------------------------------------
@@ -293,73 +356,6 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
             }
         }
     }
-
-    // ------------------------------------------------------------------------
-    // 3. Upload Prism Hadamard sign vectors
-    // ------------------------------------------------------------------------
-    if (meta_.hadamard.enabled) {
-        for (const auto& kv : meta_.hadamard.signs) {
-            float* d_s = nullptr;
-            const size_t bytes = kv.second.size() * sizeof(float);
-            if (!check_hip(hipMalloc(&d_s, bytes), "hipMalloc(hadamard_signs)", err)) return false;
-            if (!check_hip(hipMemcpy(d_s, kv.second.data(), bytes, hipMemcpyHostToDevice),
-                           "hipMemcpy(hadamard_signs)", err)) {
-                (void)hipFree(d_s);
-                return false;
-            }
-            d_signs_[kv.first] = d_s;
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // 4. Allocate KV cache (FP16), GDN states (FP32), and device pos counter
-    // ------------------------------------------------------------------------
-    const size_t kv_layer_elems = static_cast<size_t>(max_ctx_) * meta_.n_head_kv * meta_.head_dim;
-    const size_t kv_total_bytes = static_cast<size_t>(n_fa_layers_) * kv_layer_elems * sizeof(uint16_t);
-    if (!check_hip(hipMalloc(&d_k_cache_, kv_total_bytes), "hipMalloc(k_cache)", err)) return false;
-    if (!check_hip(hipMalloc(&d_v_cache_, kv_total_bytes), "hipMalloc(v_cache)", err)) return false;
-
-    const size_t ssm_layer_elems  = static_cast<size_t>(meta_.ssm_dt_rank) * meta_.ssm_state_size * meta_.ssm_state_size;
-    const size_t ssm_total_bytes  = static_cast<size_t>(n_gdn_layers_) * ssm_layer_elems * sizeof(float);
-    const size_t conv_layer_elems = static_cast<size_t>(meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
-    const size_t conv_total_bytes = static_cast<size_t>(n_gdn_layers_) * conv_layer_elems * sizeof(float);
-    if (!check_hip(hipMalloc(&d_ssm_state_, ssm_total_bytes), "hipMalloc(ssm_state)", err)) return false;
-    if (!check_hip(hipMalloc(&d_conv_state_, conv_total_bytes), "hipMalloc(conv_state)", err)) return false;
-    if (!check_hip(hipMalloc(&d_pos_, sizeof(int32_t)), "hipMalloc(d_pos)", err)) return false;
-
-    // ------------------------------------------------------------------------
-    // 5. Allocate activation scratch buffers (sized for prefill_chunk_)
-    // ------------------------------------------------------------------------
-    const size_t M = static_cast<size_t>(prefill_chunk_);
-    const size_t n_embd    = meta_.n_embd;
-    const size_t n_ff      = meta_.n_ff;
-    const size_t q_dim     = static_cast<size_t>(meta_.n_head) * meta_.head_dim;
-    const size_t kv_dim    = static_cast<size_t>(meta_.n_head_kv) * meta_.head_dim;
-    const size_t conv_dim  = meta_.ssm_conv_dim();
-    const size_t ssm_inner = meta_.ssm_inner_size;
-    const size_t nv        = meta_.ssm_dt_rank;
-
-    const size_t buf_a_cols = std::max({n_ff, 2 * q_dim, conv_dim});
-    const size_t buf_b_cols = std::max({n_ff, q_dim + 2 * kv_dim, conv_dim + 2 * nv});
-    const size_t buf_c_cols = 2 * std::max(q_dim, ssm_inner);
-    const size_t buf_d_cols = std::max(q_dim, ssm_inner);
-    const int    max_K      = static_cast<int>(std::max({n_embd, n_ff, q_dim, ssm_inner}));
-    const size_t q8_bytes   = ptq1_matmul_scratch_bytes(prefill_chunk_, max_K);
-    const size_t q8_act_sz  = q8_act_blocks_bytes(max_K);
-
-    if (!check_hip(hipMalloc(&d_x_,          M * n_embd * sizeof(float)),     "hipMalloc(d_x)", err)) return false;
-    if (!check_hip(hipMalloc(&d_norm_,       M * n_embd * sizeof(float)),     "hipMalloc(d_norm)", err)) return false;
-    if (!check_hip(hipMalloc(&d_norm_h_,     M * n_embd * sizeof(float)),     "hipMalloc(d_norm_h)", err)) return false;
-    if (!check_hip(hipMalloc(&d_proj_,       M * n_embd * sizeof(float)),     "hipMalloc(d_proj)", err)) return false;
-    if (!check_hip(hipMalloc(&d_buf_a_,      M * buf_a_cols * sizeof(float)), "hipMalloc(d_buf_a)", err)) return false;
-    if (!check_hip(hipMalloc(&d_buf_b_,      M * buf_b_cols * sizeof(float)), "hipMalloc(d_buf_b)", err)) return false;
-    if (!check_hip(hipMalloc(&d_buf_c_,      M * buf_c_cols * sizeof(float)), "hipMalloc(d_buf_c)", err)) return false;
-    if (!check_hip(hipMalloc(&d_buf_d_,      M * buf_d_cols * sizeof(float)), "hipMalloc(d_buf_d)", err)) return false;
-    if (!check_hip(hipMalloc(&d_scratch_q8_, q8_bytes),                       "hipMalloc(d_scratch_q8)", err)) return false;
-    if (!check_hip(hipMalloc(&d_q8_act_,     q8_act_sz),                      "hipMalloc(d_q8_act)", err)) return false;
-    if (!check_hip(hipMalloc(&d_logits_,     static_cast<size_t>(meta_.n_vocab) * sizeof(float)), "hipMalloc(d_logits)", err)) return false;
-    if (!check_hip(hipMalloc(&d_tokens_,     M * sizeof(int32_t)),            "hipMalloc(d_tokens)", err)) return false;
-    if (!check_hip(hipMalloc(&d_argmax_,     sizeof(int32_t)),                "hipMalloc(d_argmax)", err)) return false;
 
     h_logits_.resize(meta_.n_vocab);
     reset_state();
