@@ -1,0 +1,1159 @@
+#include "kernels.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+namespace bonsai {
+
+namespace {
+
+// Wave32 sum reduction
+__device__ __forceinline__ float wave32_sum(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor(v, offset, 32);
+    }
+    return v;
+}
+
+// Block sum reduction for up to 256 threads (8 Wave32s)
+__device__ __forceinline__ float block_sum_256(float v, float* s_wave) {
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int nwaves = blockDim.x >> 5;
+
+    v = wave32_sum(v);
+    if (lane == 0) s_wave[wid] = v;
+    __syncthreads();
+
+    float total = (tid < nwaves) ? s_wave[tid] : 0.0f;
+    if (wid == 0) {
+        total = wave32_sum(total);
+        if (lane == 0) s_wave[0] = total;
+    }
+    __syncthreads();
+    const float res = s_wave[0];
+    __syncthreads();
+    return res;
+}
+
+// In-place 1024-point normalized Sylvester Walsh-Hadamard transform in LDS (512 threads)
+__device__ __forceinline__ void fwht_1024_lds(float* s, int tid) {
+    #pragma unroll
+    for (int stage = 0; stage < 10; ++stage) {
+        const int half_len = 1 << stage;
+        const int group    = tid >> stage;
+        const int offset   = tid & (half_len - 1);
+        const int i0       = (group << (stage + 1)) + offset;
+        const int i1       = i0 + half_len;
+        const float a      = s[i0];
+        const float b      = s[i1];
+        s[i0] = a + b;
+        s[i1] = a - b;
+        __syncthreads();
+    }
+}
+
+// Quantize 1024 floats in LDS s[1024] (multiplied by scale = 1/32) -> 32 Q8ActBlocks
+// using 512 threads (16 Wave32s; each wave quantizes 2 groups of 32 elements).
+__device__ __forceinline__ void quantize_lds_1024_to_q8(
+    const float* s,
+    float scale,
+    Q8ActBlock* out_q8_blk,
+    int tid)
+{
+    const int wid  = tid >> 5;  // 0..15
+    const int lane = tid & 31;  // 0..31
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int g = wid * 2 + p; // 0..31
+        const float val = s[g * 32 + lane] * scale;
+
+        float amax = fabsf(val);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
+        }
+
+        const float d  = amax / 127.0f;
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int32_t q = __float2int_rn(val * id);
+        q = max(-127, min(127, q));
+
+        const uint32_t b0 = static_cast<uint32_t>(q & 0xFF);
+        const uint32_t b1 = static_cast<uint32_t>(__shfl_xor(q, 1, 32) & 0xFF);
+        const uint32_t b2 = static_cast<uint32_t>(__shfl_xor(q, 2, 32) & 0xFF);
+        const uint32_t b3 = static_cast<uint32_t>(__shfl_xor(q, 3, 32) & 0xFF);
+
+        int32_t isum = q;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            isum += __shfl_xor(isum, offset, 32);
+        }
+
+        if ((lane & 3) == 0) {
+            const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            out_q8_blk[g].qs[lane >> 2] = static_cast<int32_t>(packed);
+        }
+        if (lane == 0) {
+            out_q8_blk[g].d    = d;
+            out_q8_blk[g].isum = isum;
+        }
+    }
+}
+
+// ============================================================================
+// 1. Prism Hadamard Kernels (block_size = 1024, scale = 1/32)
+// ============================================================================
+__global__ __launch_bounds__(512, 2) void k_hadamard_forward_1024(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    float* __restrict__ out,
+    int M, int K)
+{
+    __shared__ float s[1024];
+
+    const int blk = blockIdx.x; // 0 .. K/1024 - 1
+    const int m   = blockIdx.y; // 0 .. M - 1
+    if (m >= M) return;
+
+    const int tid  = threadIdx.x; // 0..511
+    const int col0 = blk * 1024 + tid;
+    const int col1 = col0 + 512;
+    const int64_t row_off = static_cast<int64_t>(m) * K;
+
+    float v0 = x[row_off + col0];
+    float v1 = x[row_off + col1];
+    if (signs != nullptr) {
+        v0 *= signs[col0];
+        v1 *= signs[col1];
+    }
+    s[tid]       = v0;
+    s[tid + 512] = v1;
+    __syncthreads();
+
+    fwht_1024_lds(s, tid);
+
+    constexpr float inv_sqrt_1024 = 0.03125f; // 1 / 32
+    out[row_off + col0] = s[tid]       * inv_sqrt_1024;
+    out[row_off + col1] = s[tid + 512] * inv_sqrt_1024;
+}
+
+__global__ __launch_bounds__(512, 2) void k_hadamard_inverse_1024(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    float* __restrict__ out,
+    int M, int K)
+{
+    __shared__ float s[1024];
+
+    const int blk = blockIdx.x;
+    const int m   = blockIdx.y;
+    if (m >= M) return;
+
+    const int tid  = threadIdx.x;
+    const int col0 = blk * 1024 + tid;
+    const int col1 = col0 + 512;
+    const int64_t row_off = static_cast<int64_t>(m) * K;
+
+    s[tid]       = x[row_off + col0];
+    s[tid + 512] = x[row_off + col1];
+    __syncthreads();
+
+    fwht_1024_lds(s, tid);
+
+    constexpr float inv_sqrt_1024 = 0.03125f;
+    float o0 = s[tid]       * inv_sqrt_1024;
+    float o1 = s[tid + 512] * inv_sqrt_1024;
+    if (signs != nullptr) {
+        o0 *= signs[col0];
+        o1 *= signs[col1];
+    }
+    out[row_off + col0] = o0;
+    out[row_off + col1] = o1;
+}
+
+__global__ __launch_bounds__(512, 2) void k_hadamard_forward_gdn_grouped_1024(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    float* __restrict__ out,
+    int M, int hd, int nk, int rep)
+{
+    __shared__ float s[1024];
+
+    const int K   = hd * nk * rep;
+    const int blk = blockIdx.x;
+    const int m   = blockIdx.y;
+    if (m >= M) return;
+
+    const int tid  = threadIdx.x;
+    const int col0 = blk * 1024 + tid;
+    const int col1 = col0 + 512;
+    const int64_t row_off = static_cast<int64_t>(m) * K;
+
+    auto map_src_col = [hd, nk, rep](int dst_col) -> int {
+        const int d     = dst_col % hd;
+        const int dst_h = dst_col / hd;
+        const int ik    = dst_h / rep;
+        const int ir    = dst_h % rep;
+        const int src_h = ik + nk * ir;
+        return d + hd * src_h;
+    };
+
+    float v0 = x[row_off + map_src_col(col0)];
+    float v1 = x[row_off + map_src_col(col1)];
+    if (signs != nullptr) {
+        v0 *= signs[col0];
+        v1 *= signs[col1];
+    }
+    s[tid]       = v0;
+    s[tid + 512] = v1;
+    __syncthreads();
+
+    fwht_1024_lds(s, tid);
+
+    constexpr float inv_sqrt_1024 = 0.03125f;
+    out[row_off + col0] = s[tid]       * inv_sqrt_1024;
+    out[row_off + col1] = s[tid + 512] * inv_sqrt_1024;
+}
+
+// ============================================================================
+// 2. RMSNorm, Add, SwiGLU
+// ============================================================================
+__global__ __launch_bounds__(256, 4) void k_rmsnorm(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int M, int D, float eps)
+{
+    __shared__ float s_wave[8];
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid = threadIdx.x;
+    const float* x_row = x + static_cast<int64_t>(m) * D;
+    float* o_row       = out + static_cast<int64_t>(m) * D;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) {
+        const float v = x_row[i];
+        sum_sq = __builtin_fmaf(v, v, sum_sq);
+    }
+
+    const float total_sq = block_sum_256(sum_sq, s_wave);
+    const float inv_rms  = rsqrtf(total_sq / static_cast<float>(D) + eps);
+
+    for (int i = tid; i < D; i += blockDim.x) {
+        o_row[i] = x_row[i] * inv_rms * weight[i];
+    }
+}
+
+__global__ void k_add(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int n)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+__global__ void k_swiglu(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        const float g = gate[idx];
+        const float silu_g = g / (1.0f + expf(-g));
+        out[idx] = silu_g * up[idx];
+    }
+}
+
+// ============================================================================
+// 3. Full Attention: Q+gate split + Q-RMSNorm + partial NeoX RoPE
+// ============================================================================
+__global__ __launch_bounds__(256, 4) void k_q_gate_split_norm_rope(
+    const float* __restrict__ q_gate_in,
+    const float* __restrict__ q_norm_w,
+    float* __restrict__ Q_out,
+    float* __restrict__ gate_out,
+    int M, int n_head, int head_dim, int rope_dim,
+    int pos_offset, float rope_theta, float eps)
+{
+    __shared__ float s_wave[8];
+    __shared__ float s_q[256];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x; // 0 .. head_dim - 1
+    if (h >= n_head || m >= M || d >= head_dim) return;
+
+    const int64_t in_base  = (static_cast<int64_t>(m) * n_head + h) * (2 * head_dim);
+    const int64_t out_base = (static_cast<int64_t>(m) * n_head + h) * head_dim;
+
+    const float q_val = q_gate_in[in_base + d];
+    gate_out[out_base + d] = q_gate_in[in_base + head_dim + d];
+
+    const float total_sq = block_sum_256(q_val * q_val, s_wave);
+    const float inv_rms  = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    s_q[d] = q_val * inv_rms * q_norm_w[d];
+    __syncthreads();
+
+    const int half_rot = rope_dim >> 1;
+    if (d < half_rot) {
+        const float freq  = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(rope_dim));
+        const float theta = static_cast<float>(pos_offset + m) * freq;
+        const float c     = cosf(theta);
+        const float s     = sinf(theta);
+        const float x0    = s_q[d];
+        const float x1    = s_q[d + half_rot];
+        Q_out[out_base + d]            = x0 * c - x1 * s;
+        Q_out[out_base + d + half_rot] = x0 * s + x1 * c;
+    } else if (d >= rope_dim) {
+        Q_out[out_base + d] = s_q[d];
+    }
+}
+
+// ============================================================================
+// 4. Full Attention: K-RMSNorm + partial NeoX RoPE + FP16 KV cache write
+// ============================================================================
+__global__ __launch_bounds__(256, 4) void k_k_norm_rope_kv_write(
+    const float* __restrict__ K_in,
+    const float* __restrict__ V_in,
+    const float* __restrict__ k_norm_w,
+    uint16_t* __restrict__ K_cache,
+    uint16_t* __restrict__ V_cache,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    int pos_offset, float rope_theta, float eps)
+{
+    __shared__ float s_wave[8];
+    __shared__ float s_k[256];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= n_kv_head || m >= M || d >= head_dim) return;
+
+    const int64_t in_base    = (static_cast<int64_t>(m) * n_kv_head + h) * head_dim;
+    const int64_t cache_base = (static_cast<int64_t>(pos_offset + m) * n_kv_head + h) * head_dim;
+
+    // Write V directly to FP16 cache
+    const __half v_h = __float2half(V_in[in_base + d]);
+    V_cache[cache_base + d] = *reinterpret_cast<const uint16_t*>(&v_h);
+
+    // K-RMSNorm
+    const float k_val    = K_in[in_base + d];
+    const float total_sq = block_sum_256(k_val * k_val, s_wave);
+    const float inv_rms  = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    s_k[d] = k_val * inv_rms * k_norm_w[d];
+    __syncthreads();
+
+    // Partial NeoX RoPE + write K to FP16 cache
+    const int half_rot = rope_dim >> 1;
+    if (d < half_rot) {
+        const float freq  = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(rope_dim));
+        const float theta = static_cast<float>(pos_offset + m) * freq;
+        const float c     = cosf(theta);
+        const float s     = sinf(theta);
+        const float x0    = s_k[d];
+        const float x1    = s_k[d + half_rot];
+        const __half k0   = __float2half(x0 * c - x1 * s);
+        const __half k1   = __float2half(x0 * s + x1 * c);
+        K_cache[cache_base + d]            = *reinterpret_cast<const uint16_t*>(&k0);
+        K_cache[cache_base + d + half_rot] = *reinterpret_cast<const uint16_t*>(&k1);
+    } else if (d >= rope_dim) {
+        const __half kd = __float2half(s_k[d]);
+        K_cache[cache_base + d] = *reinterpret_cast<const uint16_t*>(&kd);
+    }
+}
+
+// ============================================================================
+// 5. Full Attention: Causal GQA Online-Softmax Attention + Sigmoid Gate
+// ============================================================================
+__global__ __launch_bounds__(256, 2) void k_gqa_attention_gated(
+    const float* __restrict__ Q,
+    const float* __restrict__ gate,
+    const uint16_t* __restrict__ K_cache,
+    const uint16_t* __restrict__ V_cache,
+    float* __restrict__ out,
+    int M, int pos_offset,
+    int n_head, int n_kv_head, int head_dim,
+    float scale)
+{
+    __shared__ float s_wave[8];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= n_head || m >= M || d >= head_dim) return;
+
+    const int kv_h    = h / (n_head / n_kv_head);
+    const int seq_len = pos_offset + m + 1;
+
+    const int64_t q_off = (static_cast<int64_t>(m) * n_head + h) * head_dim + d;
+    const float q_d = Q[q_off] * scale;
+
+    const int64_t kv_stride = static_cast<int64_t>(n_kv_head) * head_dim;
+    const uint16_t* k_ptr = K_cache + static_cast<int64_t>(kv_h) * head_dim + d;
+    const uint16_t* v_ptr = V_cache + static_cast<int64_t>(kv_h) * head_dim + d;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        const uint16_t kb = k_ptr[static_cast<int64_t>(t) * kv_stride];
+        const uint16_t vb = v_ptr[static_cast<int64_t>(t) * kv_stride];
+        const float k_d   = __half2float(*reinterpret_cast<const __half*>(&kb));
+        const float v_d   = __half2float(*reinterpret_cast<const __half*>(&vb));
+
+        const float score = block_sum_256(q_d * k_d, s_wave);
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = expf(m_max - m_new);
+        const float p     = expf(score - m_new);
+        l_sum = l_sum * alpha + p;
+        o_acc = o_acc * alpha + p * v_d;
+        m_max = m_new;
+    }
+
+    float res = (l_sum > 0.0f) ? (o_acc / l_sum) : 0.0f;
+    if (gate != nullptr) {
+        const float g = gate[q_off];
+        res *= 1.0f / (1.0f + expf(-g));
+    }
+    out[q_off] = res;
+}
+
+// ============================================================================
+// 6. Gated DeltaNet: Causal Depthwise Conv1D (k=4) + SiLU + State Update
+// ============================================================================
+__global__ __launch_bounds__(256, 4) void k_ssm_conv1d_silu_k4(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ qkv_out,
+    int M, int conv_dim)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+
+    const float4 w = *reinterpret_cast<const float4*>(conv_w + static_cast<int64_t>(c) * 4);
+    float s0 = conv_state[static_cast<int64_t>(0) * conv_dim + c];
+    float s1 = conv_state[static_cast<int64_t>(1) * conv_dim + c];
+    float s2 = conv_state[static_cast<int64_t>(2) * conv_dim + c];
+
+    for (int m = 0; m < M; ++m) {
+        const int64_t idx = static_cast<int64_t>(m) * conv_dim + c;
+        const float x = qkv_in[idx];
+        float y = __builtin_fmaf(s0, w.x, 0.0f);
+        y = __builtin_fmaf(s1, w.y, y);
+        y = __builtin_fmaf(s2, w.z, y);
+        y = __builtin_fmaf(x,  w.w, y);
+        qkv_out[idx] = y / (1.0f + expf(-y));
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+    }
+
+    conv_state[static_cast<int64_t>(0) * conv_dim + c] = s0;
+    conv_state[static_cast<int64_t>(1) * conv_dim + c] = s1;
+    conv_state[static_cast<int64_t>(2) * conv_dim + c] = s2;
+}
+
+// ============================================================================
+// 7. Gated DeltaNet: Fused L2-Norm + Recurrence + Gated RMSNorm
+//    - 1 block of 128 threads (hd=128) per V-head (48 blocks total)
+//    - State S stored transposed as S[hv][k][v] so all 128 threads access
+//      contiguous memory across v = 0..127 (100% coalesced, L2-resident!)
+// ============================================================================
+__global__ __launch_bounds__(128, 2) void k_gated_delta_net(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ z,
+    const float* __restrict__ alpha_raw,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_norm_w,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int M, int hd, int num_k_heads, int num_v_heads, float eps)
+{
+    __shared__ float s_wave[4];
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+
+    const int hv = blockIdx.x;  // 0 .. num_v_heads - 1 (48)
+    const int v  = threadIdx.x; // 0 .. hd - 1 (128)
+    if (hv >= num_v_heads || v >= hd) return;
+
+    const int hk       = hv % num_k_heads; // tiled repeat mapping
+    const int key_dim  = num_k_heads * hd;
+    const int val_dim  = num_v_heads * hd;
+    const int conv_dim = 2 * key_dim + val_dim;
+
+    const float dt_b   = ssm_dt_bias[hv];
+    const float a_val  = ssm_a[hv];
+    const float norm_w = ssm_norm_w[v];
+    const float q_scale = rsqrtf(static_cast<float>(hd));
+
+    float* S_head = state + static_cast<int64_t>(hv) * hd * hd;
+
+    for (int m = 0; m < M; ++m) {
+        const float* qkv_m = qkv_conv + static_cast<int64_t>(m) * conv_dim;
+        const float q_raw  = qkv_m[hk * hd + v];
+        const float k_raw  = qkv_m[key_dim + hk * hd + v];
+        const float v_val  = qkv_m[2 * key_dim + hv * hd + v];
+
+        // L2 norm on Q and K heads
+        const float q_sq = block_sum_256(q_raw * q_raw, s_wave);
+        const float k_sq = block_sum_256(k_raw * k_raw, s_wave);
+        sq[v] = q_raw * rsqrtf(q_sq + eps) * q_scale;
+        sk[v] = k_raw * rsqrtf(k_sq + eps);
+        __syncthreads();
+
+        // Gates: beta = sigmoid(beta_raw), g = ssm_a * softplus(alpha_raw + dt_bias)
+        const int64_t g_idx = static_cast<int64_t>(m) * num_v_heads + hv;
+        const float beta    = 1.0f / (1.0f + expf(-beta_raw[g_idx]));
+        const float a_in    = alpha_raw[g_idx] + dt_b;
+        const float sp      = (a_in > 20.0f) ? a_in : log1pf(expf(a_in));
+        const float decay   = expf(a_val * sp);
+
+        // Pass 1: kv_mem[v] = sum_k (S[k][v] * decay) * k[k]
+        float kv_mem = 0.0f;
+        for (int k = 0; k < hd; ++k) {
+            const float s_kv = S_head[k * hd + v] * decay;
+            kv_mem = __builtin_fmaf(s_kv, sk[k], kv_mem);
+        }
+
+        const float delta = (v_val - kv_mem) * beta;
+
+        // Pass 2: S[k][v] = S[k][v] * decay + k[k] * delta; o[v] = sum_k S[k][v] * q[k]
+        float o_v = 0.0f;
+        for (int k = 0; k < hd; ++k) {
+            const float s_kv = __builtin_fmaf(sk[k], delta, S_head[k * hd + v] * decay);
+            S_head[k * hd + v] = s_kv;
+            o_v = __builtin_fmaf(s_kv, sq[k], o_v);
+        }
+
+        // Gated RMSNorm: RMSNorm(o, ssm_norm_w, eps) * silu(z)
+        const float o_sq    = block_sum_256(o_v * o_v, s_wave);
+        const float inv_rms = rsqrtf(o_sq / static_cast<float>(hd) + eps);
+        const int64_t o_idx = static_cast<int64_t>(m) * val_dim + hv * hd + v;
+        const float z_val   = z[o_idx];
+        const float silu_z  = z_val / (1.0f + expf(-z_val));
+        out[o_idx] = o_v * inv_rms * norm_w * silu_z;
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// 8. Fast GPU Argmax (single-block 256-thread reduction over n_vocab)
+// ============================================================================
+__global__ __launch_bounds__(256, 1) void k_argmax(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_idx,
+    int n)
+{
+    __shared__ float   s_val[8];
+    __shared__ int32_t s_idx[8];
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    float   best_val = -1e38f;
+    int32_t best_idx = 0;
+    for (int i = tid; i < n; i += 256) {
+        const float v = logits[i];
+        if (v > best_val) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+
+    // Wave32 argmax reduction
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float   ov = __shfl_down(best_val, offset, 32);
+        const int32_t oi = __shfl_down(best_idx, offset, 32);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+
+    if (lane == 0) {
+        s_val[wid] = best_val;
+        s_idx[wid] = best_idx;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        best_val = (lane < 8) ? s_val[lane] : -1e38f;
+        best_idx = (lane < 8) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            const float   ov = __shfl_down(best_val, offset, 32);
+            const int32_t oi = __shfl_down(best_idx, offset, 32);
+            if (ov > best_val || (ov == best_val && oi < best_idx)) {
+                best_val = ov;
+                best_idx = oi;
+            }
+        }
+        if (lane == 0) {
+            *out_idx = best_idx;
+        }
+    }
+}
+
+// ============================================================================
+// 9. Pass 2: Fused M=1 Norm/Hadamard -> Q8ActBlock & Static HIP Graph d_pos Ops
+// ============================================================================
+
+__global__ __launch_bounds__(512, 2) void k_rmsnorm_hadamard_q8_1024(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ signs,
+    float* __restrict__ norm_out,
+    Q8ActBlock* __restrict__ q8_out,
+    int D, float eps)
+{
+    __shared__ float s[1024];
+    __shared__ float s_wave[16];
+
+    const int tid  = threadIdx.x; // 0..511
+    const int wid  = tid >> 5;    // 0..15
+    const int lane = tid & 31;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < D; i += 512) {
+        const float v = x[i];
+        sum_sq = __builtin_fmaf(v, v, sum_sq);
+    }
+
+    sum_sq = wave32_sum(sum_sq);
+    if (lane == 0) s_wave[wid] = sum_sq;
+    __syncthreads();
+
+    if (wid == 0) {
+        float t = (lane < 16) ? s_wave[lane] : 0.0f;
+        t = wave32_sum(t);
+        if (lane == 0) s_wave[0] = rsqrtf(t / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_wave[0];
+
+    const int nblk = D / 1024;
+    for (int blk = 0; blk < nblk; ++blk) {
+        const int col0 = blk * 1024 + tid;
+        const int col1 = col0 + 512;
+
+        float n0 = x[col0] * inv_rms * weight[col0];
+        float n1 = x[col1] * inv_rms * weight[col1];
+        if (norm_out != nullptr) {
+            norm_out[col0] = n0;
+            norm_out[col1] = n1;
+        }
+        if (signs != nullptr) {
+            n0 *= signs[col0];
+            n1 *= signs[col1];
+        }
+        s[tid]       = n0;
+        s[tid + 512] = n1;
+        __syncthreads();
+
+        fwht_1024_lds(s, tid);
+        quantize_lds_1024_to_q8(s, 0.03125f, q8_out + blk * 32, tid);
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(512, 2) void k_hadamard_q8_1024(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    Q8ActBlock* __restrict__ q8_out)
+{
+    __shared__ float s[1024];
+
+    const int blk  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int col0 = blk * 1024 + tid;
+    const int col1 = col0 + 512;
+
+    float v0 = x[col0];
+    float v1 = x[col1];
+    if (signs != nullptr) {
+        v0 *= signs[col0];
+        v1 *= signs[col1];
+    }
+    s[tid]       = v0;
+    s[tid + 512] = v1;
+    __syncthreads();
+
+    fwht_1024_lds(s, tid);
+    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + blk * 32, tid);
+}
+
+__global__ __launch_bounds__(512, 2) void k_hadamard_gdn_grouped_q8_1024(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    Q8ActBlock* __restrict__ q8_out,
+    int hd, int nk, int rep)
+{
+    __shared__ float s[1024];
+
+    const int blk  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int col0 = blk * 1024 + tid;
+    const int col1 = col0 + 512;
+
+    auto map_src_col = [hd, nk, rep](int dst_col) -> int {
+        const int d     = dst_col % hd;
+        const int dst_h = dst_col / hd;
+        const int ik    = dst_h / rep;
+        const int ir    = dst_h % rep;
+        const int src_h = ik + nk * ir;
+        return d + hd * src_h;
+    };
+
+    float v0 = x[map_src_col(col0)];
+    float v1 = x[map_src_col(col1)];
+    if (signs != nullptr) {
+        v0 *= signs[col0];
+        v1 *= signs[col1];
+    }
+    s[tid]       = v0;
+    s[tid + 512] = v1;
+    __syncthreads();
+
+    fwht_1024_lds(s, tid);
+    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + blk * 32, tid);
+}
+
+__global__ void k_set_pos(int32_t* d_pos, int32_t val) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *d_pos = val;
+}
+
+__global__ void k_inc_pos(int32_t* d_pos, int32_t delta) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *d_pos += delta;
+}
+
+__global__ __launch_bounds__(256, 4) void k_q_gate_split_norm_rope_dpos(
+    const float* __restrict__ q_gate_in,
+    const float* __restrict__ q_norm_w,
+    float* __restrict__ Q_out,
+    float* __restrict__ gate_out,
+    int M, int n_head, int head_dim, int rope_dim,
+    const int32_t* __restrict__ d_pos, float rope_theta, float eps)
+{
+    __shared__ float s_wave[8];
+    __shared__ float s_q[256];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= n_head || m >= M || d >= head_dim) return;
+
+    const int pos_offset = *d_pos;
+    const int64_t in_base  = (static_cast<int64_t>(m) * n_head + h) * (2 * head_dim);
+    const int64_t out_base = (static_cast<int64_t>(m) * n_head + h) * head_dim;
+
+    const float q_val = q_gate_in[in_base + d];
+    gate_out[out_base + d] = q_gate_in[in_base + head_dim + d];
+
+    const float total_sq = block_sum_256(q_val * q_val, s_wave);
+    const float inv_rms  = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    s_q[d] = q_val * inv_rms * q_norm_w[d];
+    __syncthreads();
+
+    const int half_rot = rope_dim >> 1;
+    if (d < half_rot) {
+        const float freq  = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(rope_dim));
+        const float theta = static_cast<float>(pos_offset + m) * freq;
+        const float c     = cosf(theta);
+        const float s     = sinf(theta);
+        const float x0    = s_q[d];
+        const float x1    = s_q[d + half_rot];
+        Q_out[out_base + d]            = x0 * c - x1 * s;
+        Q_out[out_base + d + half_rot] = x0 * s + x1 * c;
+    } else if (d >= rope_dim) {
+        Q_out[out_base + d] = s_q[d];
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void k_k_norm_rope_kv_write_dpos(
+    const float* __restrict__ K_in,
+    const float* __restrict__ V_in,
+    const float* __restrict__ k_norm_w,
+    uint16_t* __restrict__ K_cache,
+    uint16_t* __restrict__ V_cache,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    const int32_t* __restrict__ d_pos, float rope_theta, float eps)
+{
+    __shared__ float s_wave[8];
+    __shared__ float s_k[256];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= n_kv_head || m >= M || d >= head_dim) return;
+
+    const int pos_offset = *d_pos;
+    const int64_t in_base    = (static_cast<int64_t>(m) * n_kv_head + h) * head_dim;
+    const int64_t cache_base = (static_cast<int64_t>(pos_offset + m) * n_kv_head + h) * head_dim;
+
+    const __half v_h = __float2half(V_in[in_base + d]);
+    V_cache[cache_base + d] = *reinterpret_cast<const uint16_t*>(&v_h);
+
+    const float k_val    = K_in[in_base + d];
+    const float total_sq = block_sum_256(k_val * k_val, s_wave);
+    const float inv_rms  = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    s_k[d] = k_val * inv_rms * k_norm_w[d];
+    __syncthreads();
+
+    const int half_rot = rope_dim >> 1;
+    if (d < half_rot) {
+        const float freq  = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(rope_dim));
+        const float theta = static_cast<float>(pos_offset + m) * freq;
+        const float c     = cosf(theta);
+        const float s     = sinf(theta);
+        const float x0    = s_k[d];
+        const float x1    = s_k[d + half_rot];
+        const __half k0   = __float2half(x0 * c - x1 * s);
+        const __half k1   = __float2half(x0 * s + x1 * c);
+        K_cache[cache_base + d]            = *reinterpret_cast<const uint16_t*>(&k0);
+        K_cache[cache_base + d + half_rot] = *reinterpret_cast<const uint16_t*>(&k1);
+    } else if (d >= rope_dim) {
+        const __half kd = __float2half(s_k[d]);
+        K_cache[cache_base + d] = *reinterpret_cast<const uint16_t*>(&kd);
+    }
+}
+
+__global__ __launch_bounds__(256, 2) void k_gqa_attention_gated_dpos(
+    const float* __restrict__ Q,
+    const float* __restrict__ gate,
+    const uint16_t* __restrict__ K_cache,
+    const uint16_t* __restrict__ V_cache,
+    float* __restrict__ out,
+    int M, const int32_t* __restrict__ d_pos,
+    int n_head, int n_kv_head, int head_dim,
+    float scale)
+{
+    __shared__ float s_wave[8];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= n_head || m >= M || d >= head_dim) return;
+
+    const int pos_offset = *d_pos;
+    const int kv_h       = h / (n_head / n_kv_head);
+    const int seq_len    = pos_offset + m + 1;
+
+    const int64_t q_off = (static_cast<int64_t>(m) * n_head + h) * head_dim + d;
+    const float q_d = Q[q_off] * scale;
+
+    const int64_t kv_stride = static_cast<int64_t>(n_kv_head) * head_dim;
+    const uint16_t* k_ptr = K_cache + static_cast<int64_t>(kv_h) * head_dim + d;
+    const uint16_t* v_ptr = V_cache + static_cast<int64_t>(kv_h) * head_dim + d;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        const uint16_t kb = k_ptr[static_cast<int64_t>(t) * kv_stride];
+        const uint16_t vb = v_ptr[static_cast<int64_t>(t) * kv_stride];
+        const float k_d   = __half2float(*reinterpret_cast<const __half*>(&kb));
+        const float v_d   = __half2float(*reinterpret_cast<const __half*>(&vb));
+
+        const float score = block_sum_256(q_d * k_d, s_wave);
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = expf(m_max - m_new);
+        const float p     = expf(score - m_new);
+        l_sum = l_sum * alpha + p;
+        o_acc = o_acc * alpha + p * v_d;
+        m_max = m_new;
+    }
+
+    float res = (l_sum > 0.0f) ? (o_acc / l_sum) : 0.0f;
+    if (gate != nullptr) {
+        const float g = gate[q_off];
+        res *= 1.0f / (1.0f + expf(-g));
+    }
+    out[q_off] = res;
+}
+
+} // anonymous namespace
+
+// ============================================================================
+// Public Launchers
+// ============================================================================
+
+void launch_hadamard_forward(
+    const float* x,
+    const float* signs,
+    float* out,
+    int M, int K,
+    int block_size,
+    hipStream_t stream)
+{
+    (void)block_size; // fixed 1024 for Prism Hadamard v1
+    dim3 grid(K / 1024, M);
+    k_hadamard_forward_1024<<<grid, 512, 0, stream>>>(x, signs, out, M, K);
+}
+
+void launch_hadamard_forward_gdn_grouped(
+    const float* x,
+    const float* signs,
+    float* out,
+    int M, int hd, int nk, int rep,
+    int block_size,
+    hipStream_t stream)
+{
+    (void)block_size;
+    const int K = hd * nk * rep;
+    dim3 grid(K / 1024, M);
+    k_hadamard_forward_gdn_grouped_1024<<<grid, 512, 0, stream>>>(x, signs, out, M, hd, nk, rep);
+}
+
+void launch_hadamard_inverse(
+    const float* x,
+    const float* signs,
+    float* out,
+    int M, int K,
+    int block_size,
+    hipStream_t stream)
+{
+    (void)block_size;
+    dim3 grid(K / 1024, M);
+    k_hadamard_inverse_1024<<<grid, 512, 0, stream>>>(x, signs, out, M, K);
+}
+
+void launch_rmsnorm(
+    const float* x,
+    const float* weight,
+    float* out,
+    int M, int D,
+    float eps,
+    hipStream_t stream)
+{
+    k_rmsnorm<<<M, 256, 0, stream>>>(x, weight, out, M, D, eps);
+}
+
+void launch_add(
+    const float* a,
+    const float* b,
+    float* out,
+    int n,
+    hipStream_t stream)
+{
+    const int blocks = (n + 255) / 256;
+    k_add<<<blocks, 256, 0, stream>>>(a, b, out, n);
+}
+
+void launch_swiglu(
+    const float* gate,
+    const float* up,
+    float* out,
+    int n,
+    hipStream_t stream)
+{
+    const int blocks = (n + 255) / 256;
+    k_swiglu<<<blocks, 256, 0, stream>>>(gate, up, out, n);
+}
+
+void launch_q_gate_split_norm_rope(
+    const float* q_gate_in,
+    const float* q_norm_w,
+    float* Q_out,
+    float* gate_out,
+    int M, int n_head, int head_dim, int rope_dim,
+    int pos_offset, float rope_theta,
+    float eps,
+    hipStream_t stream)
+{
+    dim3 grid(n_head, M);
+    k_q_gate_split_norm_rope<<<grid, head_dim, 0, stream>>>(
+        q_gate_in, q_norm_w, Q_out, gate_out,
+        M, n_head, head_dim, rope_dim, pos_offset, rope_theta, eps);
+}
+
+void launch_k_norm_rope_kv_write(
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    uint16_t* K_cache,
+    uint16_t* V_cache,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    int pos_offset, float rope_theta,
+    float eps,
+    hipStream_t stream)
+{
+    dim3 grid(n_kv_head, M);
+    k_k_norm_rope_kv_write<<<grid, head_dim, 0, stream>>>(
+        K_in, V_in, k_norm_w, K_cache, V_cache,
+        M, n_kv_head, head_dim, rope_dim, pos_offset, rope_theta, eps);
+}
+
+void launch_gqa_attention_gated(
+    const float* Q,
+    const float* gate,
+    const uint16_t* K_cache,
+    const uint16_t* V_cache,
+    float* out,
+    int M, int pos_offset,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream)
+{
+    dim3 grid(n_head, M);
+    k_gqa_attention_gated<<<grid, head_dim, 0, stream>>>(
+        Q, gate, K_cache, V_cache, out,
+        M, pos_offset, n_head, n_kv_head, head_dim, scale);
+}
+
+void launch_ssm_conv1d_silu(
+    const float* qkv_in,
+    const float* conv_w,
+    float* conv_state,
+    float* qkv_out,
+    int M, int conv_dim,
+    int kernel_size,
+    hipStream_t stream)
+{
+    (void)kernel_size; // fixed k=4 for Qwen3.5
+    const int blocks = (conv_dim + 255) / 256;
+    k_ssm_conv1d_silu_k4<<<blocks, 256, 0, stream>>>(qkv_in, conv_w, conv_state, qkv_out, M, conv_dim);
+}
+
+void launch_gated_delta_net(
+    const float* qkv_conv,
+    const float* z,
+    const float* alpha_raw,
+    const float* beta_raw,
+    const float* ssm_dt_bias,
+    const float* ssm_a,
+    const float* ssm_norm_w,
+    float* state,
+    float* out,
+    int M, int hd, int num_k_heads, int num_v_heads,
+    float eps,
+    hipStream_t stream)
+{
+    k_gated_delta_net<<<num_v_heads, hd, 0, stream>>>(
+        qkv_conv, z, alpha_raw, beta_raw, ssm_dt_bias, ssm_a, ssm_norm_w,
+        state, out, M, hd, num_k_heads, num_v_heads, eps);
+}
+
+void launch_argmax(
+    const float* logits,
+    int32_t* out_idx,
+    int n,
+    hipStream_t stream)
+{
+    k_argmax<<<1, 256, 0, stream>>>(logits, out_idx, n);
+}
+
+void launch_rmsnorm_hadamard_q8(
+    const float* x,
+    const float* weight,
+    const float* signs,
+    float* norm_out,
+    Q8ActBlock* q8_out,
+    int D,
+    float eps,
+    hipStream_t stream)
+{
+    k_rmsnorm_hadamard_q8_1024<<<1, 512, 0, stream>>>(x, weight, signs, norm_out, q8_out, D, eps);
+}
+
+void launch_hadamard_q8(
+    const float* x,
+    const float* signs,
+    Q8ActBlock* q8_out,
+    int K,
+    hipStream_t stream)
+{
+    k_hadamard_q8_1024<<<K / 1024, 512, 0, stream>>>(x, signs, q8_out);
+}
+
+void launch_hadamard_gdn_grouped_q8(
+    const float* x,
+    const float* signs,
+    Q8ActBlock* q8_out,
+    int hd, int nk, int rep,
+    hipStream_t stream)
+{
+    const int K = hd * nk * rep;
+    k_hadamard_gdn_grouped_q8_1024<<<K / 1024, 512, 0, stream>>>(x, signs, q8_out, hd, nk, rep);
+}
+
+void launch_set_pos(int32_t* d_pos, int32_t val, hipStream_t stream) {
+    k_set_pos<<<1, 1, 0, stream>>>(d_pos, val);
+}
+
+void launch_inc_pos(int32_t* d_pos, int32_t delta, hipStream_t stream) {
+    k_inc_pos<<<1, 1, 0, stream>>>(d_pos, delta);
+}
+
+void launch_q_gate_split_norm_rope_dpos(
+    const float* q_gate_in,
+    const float* q_norm_w,
+    float* Q_out,
+    float* gate_out,
+    int M, int n_head, int head_dim, int rope_dim,
+    const int32_t* d_pos, float rope_theta,
+    float eps,
+    hipStream_t stream)
+{
+    dim3 grid(n_head, M);
+    k_q_gate_split_norm_rope_dpos<<<grid, head_dim, 0, stream>>>(
+        q_gate_in, q_norm_w, Q_out, gate_out,
+        M, n_head, head_dim, rope_dim, d_pos, rope_theta, eps);
+}
+
+void launch_k_norm_rope_kv_write_dpos(
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    uint16_t* K_cache,
+    uint16_t* V_cache,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    const int32_t* d_pos, float rope_theta,
+    float eps,
+    hipStream_t stream)
+{
+    dim3 grid(n_kv_head, M);
+    k_k_norm_rope_kv_write_dpos<<<grid, head_dim, 0, stream>>>(
+        K_in, V_in, k_norm_w, K_cache, V_cache,
+        M, n_kv_head, head_dim, rope_dim, d_pos, rope_theta, eps);
+}
+
+void launch_gqa_attention_gated_dpos(
+    const float* Q,
+    const float* gate,
+    const uint16_t* K_cache,
+    const uint16_t* V_cache,
+    float* out,
+    int M, const int32_t* d_pos,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream)
+{
+    dim3 grid(n_head, M);
+    k_gqa_attention_gated_dpos<<<grid, head_dim, 0, stream>>>(
+        Q, gate, K_cache, V_cache, out,
+        M, d_pos, n_head, n_kv_head, head_dim, scale);
+}
+
+} // namespace bonsai

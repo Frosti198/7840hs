@@ -119,7 +119,7 @@ static bool try_dispatch_wmma(
 {
     if (st.disabled || !st.is_gfx1103) return false;
     if (transA != rocblas_operation_transpose || transB != rocblas_operation_none) return false;
-    if (batch_count <= 0 || m < 64 || n < 64 || k < 32 || (k % 32) != 0) return false;
+    if (batch_count <= 0 || m < 64 || n < 32 || k < 32 || (k % 32) != 0) return false;
     if (lda != k || ldb != k || ldc < m || ldd < m) return false;
     if (!a || !b || !d || !alpha || !beta) return false;
     if (a_type != b_type) return false;
@@ -148,9 +148,14 @@ static bool try_dispatch_wmma(
 
     const uint64_t gflop = (uint64_t)((2.0 * (double)m * (double)n * (double)k * (double)batch_count) * 1e-9);
 
-    if (a_type == rocblas_datatype_f16_r && compute_type == rocblas_datatype_f32_r) {
-        const float af = *reinterpret_cast<const float*>(alpha);
-        const float bf = *reinterpret_cast<const float*>(beta);
+    if (a_type == rocblas_datatype_f16_r &&
+        (compute_type == rocblas_datatype_f32_r || compute_type == rocblas_datatype_f16_r)) {
+        const float af = (compute_type == rocblas_datatype_f16_r)
+            ? static_cast<float>(*reinterpret_cast<const _Float16*>(alpha))
+            : *reinterpret_cast<const float*>(alpha);
+        const float bf = (compute_type == rocblas_datatype_f16_r)
+            ? static_cast<float>(*reinterpret_cast<const _Float16*>(beta))
+            : *reinterpret_cast<const float*>(beta);
 
         if (d_type == rocblas_datatype_f32_r && (bf == 0.0f || c_type == rocblas_datatype_f32_r)) {
             hipLaunchKernelGGL(

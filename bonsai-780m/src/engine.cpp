@@ -1,0 +1,839 @@
+#include "engine.hpp"
+
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <utility>
+
+namespace bonsai {
+
+namespace {
+
+inline bool check_hip(hipError_t e, const char* what, std::string* err) {
+    if (e == hipSuccess) return true;
+    if (err) {
+        *err = std::string(what) + ": " + hipGetErrorString(e);
+    }
+    return false;
+}
+
+inline size_t align_up(size_t n, size_t a) noexcept {
+    return (n + a - 1) & ~(a - 1);
+}
+
+std::string blk_name(uint32_t il, const char* suffix) {
+    return "blk." + std::to_string(il) + "." + suffix;
+}
+
+} // namespace
+
+Engine::~Engine() {
+    release();
+}
+
+void Engine::release() {
+    if (decode_graph_exec_) {
+        (void)hipGraphExecDestroy(decode_graph_exec_);
+        decode_graph_exec_ = nullptr;
+    }
+
+    if (stream_) {
+        (void)hipStreamSynchronize(stream_);
+        (void)hipStreamDestroy(stream_);
+        stream_ = nullptr;
+    }
+
+    auto free_dev = [](auto*& p) {
+        if (p) {
+            (void)hipFree(p);
+            p = nullptr;
+        }
+    };
+
+    free_dev(d_x_);
+    free_dev(d_norm_);
+    free_dev(d_norm_h_);
+    free_dev(d_proj_);
+    free_dev(d_buf_a_);
+    free_dev(d_buf_b_);
+    free_dev(d_buf_c_);
+    free_dev(d_buf_d_);
+    free_dev(d_scratch_q8_);
+    free_dev(d_q8_act_);
+    free_dev(d_logits_);
+    free_dev(d_tokens_);
+    free_dev(d_argmax_);
+
+    free_dev(d_k_cache_);
+    free_dev(d_v_cache_);
+    free_dev(d_ssm_state_);
+    free_dev(d_conv_state_);
+    free_dev(d_pos_);
+
+    for (auto& kv : d_signs_) {
+        if (kv.second) (void)hipFree(kv.second);
+    }
+    d_signs_.clear();
+
+    if (weight_arena_dev_) {
+        (void)hipFree(weight_arena_dev_);
+        weight_arena_dev_ = nullptr;
+    }
+    if (zero_copy_registered_ && registered_host_ptr_) {
+        (void)hipHostUnregister(registered_host_ptr_);
+        zero_copy_registered_ = false;
+        registered_host_ptr_ = nullptr;
+    }
+
+    layers_.clear();
+    h_logits_.clear();
+    pos_ = 0;
+}
+
+const float* Engine::signs_dev(int32_t width) const noexcept {
+    auto it = d_signs_.find(width);
+    return it == d_signs_.end() ? nullptr : it->second;
+}
+
+bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* err) {
+    release();
+
+    if (!gguf.is_open()) {
+        if (err) *err = "GgufFile is not open";
+        return false;
+    }
+
+    meta_          = gguf.meta();
+    max_ctx_       = std::max<int32_t>(1, cfg.max_ctx);
+    prefill_chunk_ = std::max<int32_t>(1, cfg.prefill_chunk);
+    use_graph_     = cfg.use_graph;
+    verbose_       = cfg.verbose;
+    pos_           = 0;
+
+    if (meta_.arch != "qwen35") {
+        if (err) *err = "Unsupported model architecture: " + meta_.arch + " (expected qwen35)";
+        return false;
+    }
+
+    if (!check_hip(hipStreamCreate(&stream_), "hipStreamCreate", err)) {
+        return false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. Collect ONLY trunk tensors (skip blk.64.* MTP draft layer)
+    // ------------------------------------------------------------------------
+    struct TensorBinding {
+        const TensorInfo* info = nullptr;
+        const void**      dst  = nullptr;
+        GgmlType          expected_type = GgmlType::UNKNOWN;
+    };
+    std::vector<TensorBinding> bindings;
+    bindings.reserve(meta_.n_layer * 14 + 4);
+
+    auto bind = [&](const std::string& name, auto*& dst_ptr, GgmlType expected_type,
+                    const TensorInfo** out_info = nullptr) -> bool {
+        const TensorInfo* t = gguf.find_tensor(name);
+        if (!t) {
+            if (err) *err = "Missing required tensor: " + name;
+            return false;
+        }
+        if (t->type != expected_type) {
+            if (err) {
+                *err = "Tensor " + name + " has type " + ggml_type_name(t->type) +
+                       ", expected " + ggml_type_name(expected_type);
+            }
+            return false;
+        }
+        if (out_info) *out_info = t;
+        bindings.push_back(TensorBinding{t, reinterpret_cast<const void**>(&dst_ptr), expected_type});
+        return true;
+    };
+
+    const TensorInfo* ti_embd = nullptr;
+    const TensorInfo* ti_out  = nullptr;
+    if (!bind("token_embd.weight", w_tok_embd_, GgmlType::PTQ1_0, &ti_embd)) return false;
+    if (!bind("output_norm.weight", w_output_norm_, GgmlType::F32)) return false;
+    if (!bind("output.weight", w_output_, GgmlType::PTQ1_0, &ti_out)) return false;
+    tok_embd_hadamard_inv_ = ti_embd->is_hadamard_inverse;
+    output_hadamard_       = ti_out->is_hadamard_folded;
+
+    layers_.resize(meta_.n_layer);
+    n_fa_layers_  = 0;
+    n_gdn_layers_ = 0;
+
+    for (uint32_t il = 0; il < meta_.n_layer; ++il) {
+        auto& L = layers_[il];
+        L.is_recurrent = meta_.is_recurrent_layer(il);
+
+        if (!bind(blk_name(il, "attn_norm.weight"), L.attn_norm, GgmlType::F32)) return false;
+        if (!bind(blk_name(il, "post_attention_norm.weight"), L.post_attention_norm, GgmlType::F32)) return false;
+
+        if (!L.is_recurrent) {
+            L.fa_idx = n_fa_layers_++;
+            const TensorInfo* ti_q  = nullptr;
+            const TensorInfo* ti_wo = nullptr;
+            if (!bind(blk_name(il, "attn_q.weight"),      L.attn_q,      GgmlType::PTQ1_0, &ti_q)) return false;
+            if (!bind(blk_name(il, "attn_k.weight"),      L.attn_k,      GgmlType::PTQ1_0)) return false;
+            if (!bind(blk_name(il, "attn_v.weight"),      L.attn_v,      GgmlType::PTQ1_0)) return false;
+            if (!bind(blk_name(il, "attn_output.weight"), L.attn_output, GgmlType::PTQ1_0, &ti_wo)) return false;
+            if (!bind(blk_name(il, "attn_q_norm.weight"), L.attn_q_norm, GgmlType::F32)) return false;
+            if (!bind(blk_name(il, "attn_k_norm.weight"), L.attn_k_norm, GgmlType::F32)) return false;
+            L.attn_q_hadamard      = ti_q->is_hadamard_folded;
+            L.attn_output_hadamard = ti_wo->is_hadamard_folded;
+        } else {
+            L.gdn_idx = n_gdn_layers_++;
+            const TensorInfo* ti_qkv = nullptr;
+            const TensorInfo* ti_out_ssm = nullptr;
+            if (!bind(blk_name(il, "attn_qkv.weight"),   L.attn_qkv,    GgmlType::PTQ1_0, &ti_qkv)) return false;
+            if (!bind(blk_name(il, "attn_gate.weight"),  L.attn_gate,   GgmlType::PTQ1_0)) return false;
+            if (!bind(blk_name(il, "ssm_alpha.weight"),  L.ssm_alpha,   GgmlType::F32)) return false;
+            if (!bind(blk_name(il, "ssm_beta.weight"),   L.ssm_beta,    GgmlType::F32)) return false;
+            if (!bind(blk_name(il, "ssm_dt.bias"),       L.ssm_dt_bias, GgmlType::F32)) return false;
+            if (!bind(blk_name(il, "ssm_a"),             L.ssm_a,       GgmlType::F32)) return false;
+            if (!bind(blk_name(il, "ssm_conv1d.weight"), L.ssm_conv1d,  GgmlType::F32)) return false;
+            if (!bind(blk_name(il, "ssm_norm.weight"),   L.ssm_norm,    GgmlType::F32)) return false;
+            if (!bind(blk_name(il, "ssm_out.weight"),    L.ssm_out,     GgmlType::PTQ1_0, &ti_out_ssm)) return false;
+            L.attn_qkv_hadamard   = ti_qkv->is_hadamard_folded;
+            L.ssm_out_hadamard    = ti_out_ssm->is_hadamard_folded;
+            L.ssm_out_gdn_grouped = ti_out_ssm->is_gdn_v_grouped;
+        }
+
+        const TensorInfo* ti_fg = nullptr;
+        const TensorInfo* ti_fd = nullptr;
+        if (!bind(blk_name(il, "ffn_gate.weight"), L.ffn_gate, GgmlType::PTQ1_0, &ti_fg)) return false;
+        if (!bind(blk_name(il, "ffn_up.weight"),   L.ffn_up,   GgmlType::PTQ1_0)) return false;
+        if (!bind(blk_name(il, "ffn_down.weight"), L.ffn_down, GgmlType::PTQ1_0, &ti_fd)) return false;
+        L.ffn_gate_hadamard = ti_fg->is_hadamard_folded;
+        L.ffn_down_hadamard = ti_fd->is_hadamard_folded;
+    }
+
+    // Compute total trunk weight bytes
+    total_weight_bytes_ = 0;
+    for (const auto& b : bindings) {
+        total_weight_bytes_ += align_up(b.info->nbytes, 256);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Map/Upload weights to GPU
+    //    Default: Zero-copy hipHostRegister on mmap (96.75 GB/s = 99% of hipMalloc,
+    //    0 RAM duplication). Optional/fallback: hipMalloc arena + MADV_DONTNEED.
+    // ------------------------------------------------------------------------
+    const bool force_hipmalloc =
+        (cfg.alloc_mode == WeightAllocMode::DeviceAlloc) ||
+        (std::getenv("BONSAI_FORCE_HIPMALLOC") != nullptr);
+    bool weights_ready = false;
+
+    if (!force_hipmalloc) {
+        const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(gguf.base_ptr());
+        const uintptr_t data_addr = base_addr + gguf.data_offset();
+        const uintptr_t reg_start = data_addr & ~(page_sz - 1);
+        const size_t    reg_len   = (base_addr + gguf.file_size()) - reg_start;
+        void* reg_ptr = reinterpret_cast<void*>(reg_start);
+
+        hipError_t reg_err = hipHostRegister(reg_ptr, reg_len,
+                                             hipHostRegisterMapped | hipHostRegisterReadOnly);
+        if (reg_err != hipSuccess) {
+            reg_err = hipHostRegister(reg_ptr, reg_len, hipHostRegisterMapped);
+        }
+        if (reg_err == hipSuccess) {
+            void* dev_base = nullptr;
+            if (hipHostGetDevicePointer(&dev_base, reg_ptr, 0) == hipSuccess && dev_base != nullptr) {
+                zero_copy_registered_ = true;
+                registered_host_ptr_  = reg_ptr;
+                const uint8_t* dev_u8 = static_cast<const uint8_t*>(dev_base);
+                for (auto& b : bindings) {
+                    const uintptr_t t_addr = reinterpret_cast<uintptr_t>(b.info->data);
+                    *b.dst = dev_u8 + (t_addr - reg_start);
+                }
+                weights_ready = true;
+                if (cfg.verbose) {
+                    std::fprintf(stderr, "[engine] zero-copy hipHostRegister OK (%.2f GiB mmap)\n",
+                                 static_cast<double>(reg_len) / (1024.0 * 1024.0 * 1024.0));
+                }
+            } else {
+                (void)hipHostUnregister(reg_ptr);
+            }
+        }
+    }
+
+    if (!weights_ready) {
+        if (cfg.verbose) {
+            std::fprintf(stderr, "[engine] allocating hipMalloc arena (%.2f GiB trunk weights)\n",
+                         static_cast<double>(total_weight_bytes_) / (1024.0 * 1024.0 * 1024.0));
+        }
+        if (!check_hip(hipMalloc(&weight_arena_dev_, total_weight_bytes_), "hipMalloc(weight_arena)", err)) {
+            return false;
+        }
+        uint8_t* dst_base = static_cast<uint8_t*>(weight_arena_dev_);
+        size_t cursor = 0;
+        const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+
+        for (auto& b : bindings) {
+            uint8_t* dst_ptr = dst_base + cursor;
+            if (!check_hip(hipMemcpy(dst_ptr, b.info->data, b.info->nbytes, hipMemcpyHostToDevice),
+                           "hipMemcpy(weight)", err)) {
+                return false;
+            }
+            *b.dst = dst_ptr;
+            cursor += align_up(b.info->nbytes, 256);
+
+            // Release mmap page-cache pages immediately so we never duplicate 5.6 GiB in RAM
+            uintptr_t p_start = align_up(reinterpret_cast<uintptr_t>(b.info->data), page_sz);
+            uintptr_t p_end   = (reinterpret_cast<uintptr_t>(b.info->data) + b.info->nbytes) & ~(page_sz - 1);
+            if (p_end > p_start) {
+                madvise(reinterpret_cast<void*>(p_start), p_end - p_start, MADV_DONTNEED);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Upload Prism Hadamard sign vectors
+    // ------------------------------------------------------------------------
+    if (meta_.hadamard.enabled) {
+        for (const auto& kv : meta_.hadamard.signs) {
+            float* d_s = nullptr;
+            const size_t bytes = kv.second.size() * sizeof(float);
+            if (!check_hip(hipMalloc(&d_s, bytes), "hipMalloc(hadamard_signs)", err)) return false;
+            if (!check_hip(hipMemcpy(d_s, kv.second.data(), bytes, hipMemcpyHostToDevice),
+                           "hipMemcpy(hadamard_signs)", err)) {
+                (void)hipFree(d_s);
+                return false;
+            }
+            d_signs_[kv.first] = d_s;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Allocate KV cache (FP16), GDN states (FP32), and device pos counter
+    // ------------------------------------------------------------------------
+    const size_t kv_layer_elems = static_cast<size_t>(max_ctx_) * meta_.n_head_kv * meta_.head_dim;
+    const size_t kv_total_bytes = static_cast<size_t>(n_fa_layers_) * kv_layer_elems * sizeof(uint16_t);
+    if (!check_hip(hipMalloc(&d_k_cache_, kv_total_bytes), "hipMalloc(k_cache)", err)) return false;
+    if (!check_hip(hipMalloc(&d_v_cache_, kv_total_bytes), "hipMalloc(v_cache)", err)) return false;
+
+    const size_t ssm_layer_elems  = static_cast<size_t>(meta_.ssm_dt_rank) * meta_.ssm_state_size * meta_.ssm_state_size;
+    const size_t ssm_total_bytes  = static_cast<size_t>(n_gdn_layers_) * ssm_layer_elems * sizeof(float);
+    const size_t conv_layer_elems = static_cast<size_t>(meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
+    const size_t conv_total_bytes = static_cast<size_t>(n_gdn_layers_) * conv_layer_elems * sizeof(float);
+    if (!check_hip(hipMalloc(&d_ssm_state_, ssm_total_bytes), "hipMalloc(ssm_state)", err)) return false;
+    if (!check_hip(hipMalloc(&d_conv_state_, conv_total_bytes), "hipMalloc(conv_state)", err)) return false;
+    if (!check_hip(hipMalloc(&d_pos_, sizeof(int32_t)), "hipMalloc(d_pos)", err)) return false;
+
+    // ------------------------------------------------------------------------
+    // 5. Allocate activation scratch buffers (sized for prefill_chunk_)
+    // ------------------------------------------------------------------------
+    const size_t M = static_cast<size_t>(prefill_chunk_);
+    const size_t n_embd    = meta_.n_embd;
+    const size_t n_ff      = meta_.n_ff;
+    const size_t q_dim     = static_cast<size_t>(meta_.n_head) * meta_.head_dim;
+    const size_t kv_dim    = static_cast<size_t>(meta_.n_head_kv) * meta_.head_dim;
+    const size_t conv_dim  = meta_.ssm_conv_dim();
+    const size_t ssm_inner = meta_.ssm_inner_size;
+    const size_t nv        = meta_.ssm_dt_rank;
+
+    const size_t buf_a_cols = std::max({n_ff, 2 * q_dim, conv_dim});
+    const size_t buf_b_cols = std::max({n_ff, q_dim + 2 * kv_dim, conv_dim + 2 * nv});
+    const size_t buf_c_cols = 2 * std::max(q_dim, ssm_inner);
+    const size_t buf_d_cols = std::max(q_dim, ssm_inner);
+    const int    max_K      = static_cast<int>(std::max({n_embd, n_ff, q_dim, ssm_inner}));
+    const size_t q8_bytes   = ptq1_matmul_scratch_bytes(prefill_chunk_, max_K);
+    const size_t q8_act_sz  = q8_act_blocks_bytes(max_K);
+
+    if (!check_hip(hipMalloc(&d_x_,          M * n_embd * sizeof(float)),     "hipMalloc(d_x)", err)) return false;
+    if (!check_hip(hipMalloc(&d_norm_,       M * n_embd * sizeof(float)),     "hipMalloc(d_norm)", err)) return false;
+    if (!check_hip(hipMalloc(&d_norm_h_,     M * n_embd * sizeof(float)),     "hipMalloc(d_norm_h)", err)) return false;
+    if (!check_hip(hipMalloc(&d_proj_,       M * n_embd * sizeof(float)),     "hipMalloc(d_proj)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_a_,      M * buf_a_cols * sizeof(float)), "hipMalloc(d_buf_a)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_b_,      M * buf_b_cols * sizeof(float)), "hipMalloc(d_buf_b)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_c_,      M * buf_c_cols * sizeof(float)), "hipMalloc(d_buf_c)", err)) return false;
+    if (!check_hip(hipMalloc(&d_buf_d_,      M * buf_d_cols * sizeof(float)), "hipMalloc(d_buf_d)", err)) return false;
+    if (!check_hip(hipMalloc(&d_scratch_q8_, q8_bytes),                       "hipMalloc(d_scratch_q8)", err)) return false;
+    if (!check_hip(hipMalloc(&d_q8_act_,     q8_act_sz),                      "hipMalloc(d_q8_act)", err)) return false;
+    if (!check_hip(hipMalloc(&d_logits_,     static_cast<size_t>(meta_.n_vocab) * sizeof(float)), "hipMalloc(d_logits)", err)) return false;
+    if (!check_hip(hipMalloc(&d_tokens_,     M * sizeof(int32_t)),            "hipMalloc(d_tokens)", err)) return false;
+    if (!check_hip(hipMalloc(&d_argmax_,     sizeof(int32_t)),                "hipMalloc(d_argmax)", err)) return false;
+
+    h_logits_.resize(meta_.n_vocab);
+    reset_state();
+
+    if (use_graph_) {
+        (void)hipStreamSynchronize(stream_);
+        hipGraph_t graph = nullptr;
+        hipError_t cap_err = hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal);
+        if (cap_err == hipSuccess) {
+            emit_decode_step_kernels();
+            cap_err = hipStreamEndCapture(stream_, &graph);
+        }
+        if (cap_err == hipSuccess && graph != nullptr) {
+            hipError_t inst_err = hipGraphInstantiate(&decode_graph_exec_, graph, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(graph);
+            if (inst_err != hipSuccess) {
+                decode_graph_exec_ = nullptr;
+                use_graph_ = false;
+                if (verbose_) {
+                    std::fprintf(stderr, "[engine] hipGraphInstantiate failed (%s), falling back to eager\n",
+                                 hipGetErrorString(inst_err));
+                }
+            } else if (verbose_) {
+                std::fprintf(stderr, "[engine] static HIP Graph pre-captured & instantiated\n");
+            }
+        } else {
+            if (graph) (void)hipGraphDestroy(graph);
+            use_graph_ = false;
+            if (verbose_) {
+                std::fprintf(stderr, "[engine] hipStreamBeginCapture failed (%s), falling back to eager\n",
+                             hipGetErrorString(cap_err));
+            }
+        }
+    }
+
+    if (cfg.verbose) {
+        const double state_mib = static_cast<double>(2 * kv_total_bytes + ssm_total_bytes + conv_total_bytes) / (1024.0 * 1024.0);
+        std::fprintf(stderr, "[engine] ready: %u layers (%d GDN + %d FullAttn), ctx=%d, states=%.1f MiB, graph=%d\n",
+                     meta_.n_layer, n_gdn_layers_, n_fa_layers_, max_ctx_, state_mib, decode_graph_exec_ ? 1 : 0);
+    }
+    return true;
+}
+
+void Engine::reset_state() {
+    pos_ = 0;
+    const size_t ssm_layer_elems  = static_cast<size_t>(meta_.ssm_dt_rank) * meta_.ssm_state_size * meta_.ssm_state_size;
+    const size_t ssm_total_bytes  = static_cast<size_t>(n_gdn_layers_) * ssm_layer_elems * sizeof(float);
+    const size_t conv_layer_elems = static_cast<size_t>(meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
+    const size_t conv_total_bytes = static_cast<size_t>(n_gdn_layers_) * conv_layer_elems * sizeof(float);
+    if (d_ssm_state_)  (void)hipMemsetAsync(d_ssm_state_,  0, ssm_total_bytes,  stream_);
+    if (d_conv_state_) (void)hipMemsetAsync(d_conv_state_, 0, conv_total_bytes, stream_);
+    if (d_pos_)        launch_set_pos(d_pos_, 0, stream_);
+}
+
+bool Engine::forward(const int32_t* token_ids, int32_t n_tokens, std::string* err) {
+    if (n_tokens <= 0) return true;
+    if (pos_ + n_tokens > max_ctx_) {
+        if (err) {
+            *err = "Context overflow: pos=" + std::to_string(pos_) +
+                   " + n_tokens=" + std::to_string(n_tokens) +
+                   " > max_ctx=" + std::to_string(max_ctx_);
+        }
+        return false;
+    }
+
+    // Fast M == 1 decode path: fused sdot4 kernels + static hipGraphExec_t
+    if (n_tokens == 1) {
+        return forward_decode_one(token_ids[0], err);
+    }
+
+    // Prefill path (M > 1): chunked fused INT8 WMMA
+    int32_t offset = 0;
+    while (offset < n_tokens) {
+        const int32_t chunk = std::min(prefill_chunk_, n_tokens - offset);
+        const bool is_last  = (offset + chunk == n_tokens);
+        if (!forward_chunk(token_ids + offset, chunk, is_last, err)) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+}
+
+void Engine::emit_decode_step_kernels() {
+    const int n_embd     = static_cast<int>(meta_.n_embd);
+    const int n_ff       = static_cast<int>(meta_.n_ff);
+    const int n_vocab    = static_cast<int>(meta_.n_vocab);
+    const int n_head     = static_cast<int>(meta_.n_head);
+    const int n_head_kv  = static_cast<int>(meta_.n_head_kv);
+    const int head_dim   = static_cast<int>(meta_.head_dim);
+    const int rope_dim   = static_cast<int>(meta_.rope_dim);
+    const int q_dim      = n_head * head_dim;
+    const int kv_dim     = n_head_kv * head_dim;
+    const int hd         = static_cast<int>(meta_.ssm_state_size);
+    const int nk         = static_cast<int>(meta_.ssm_group_count);
+    const int nv         = static_cast<int>(meta_.ssm_dt_rank);
+    const int rep        = nv / nk;
+    const int ssm_inner  = static_cast<int>(meta_.ssm_inner_size);
+    const int conv_dim   = static_cast<int>(meta_.ssm_conv_dim());
+    const int conv_k     = static_cast<int>(meta_.ssm_conv_kernel);
+    const int h_blk      = meta_.hadamard.enabled ? static_cast<int>(meta_.hadamard.block_size) : 1024;
+    const float eps      = meta_.rms_norm_eps;
+    const float theta    = meta_.rope_theta;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    const float* s_embd  = signs_dev(n_embd);
+    const float* s_inner = signs_dev(q_dim);
+    const float* s_ff    = signs_dev(n_ff);
+
+    const size_t kv_layer_stride   = static_cast<size_t>(max_ctx_) * n_head_kv * head_dim;
+    const size_t ssm_layer_stride  = static_cast<size_t>(nv) * hd * hd;
+    const size_t conv_layer_stride = static_cast<size_t>(conv_k - 1) * conv_dim;
+
+    // 0. Embedding lookup (reads d_tokens_[0]) + inverse Prism Hadamard
+    launch_ptq1_get_rows(w_tok_embd_, d_tokens_, d_x_, 1, n_embd, stream_);
+    if (tok_embd_hadamard_inv_) {
+        launch_hadamard_inverse(d_x_, s_embd, d_x_, 1, n_embd, h_blk, stream_);
+    }
+
+    // 1. 64 Transformer trunk layers (M = 1 fused sdot4 path)
+    for (uint32_t il = 0; il < meta_.n_layer; ++il) {
+        const auto& L = layers_[il];
+
+        if (!L.is_recurrent) {
+            // Full Attention layer
+            launch_rmsnorm_hadamard_q8(d_x_, L.attn_norm,
+                                       L.attn_q_hadamard ? s_embd : nullptr,
+                                       nullptr, d_q8_act_, n_embd, eps, stream_);
+
+            float* d_qgate    = d_buf_a_;
+            float* d_q        = d_buf_b_;
+            float* d_k        = d_buf_b_ + q_dim;
+            float* d_v        = d_k      + kv_dim;
+            float* d_gate     = d_buf_c_;
+            float* d_attn_out = d_buf_c_ + q_dim;
+
+            launch_ptq1_gemv_sdot4(L.attn_q, d_q8_act_, d_qgate, 2 * q_dim, n_embd, nullptr, stream_);
+            launch_ptq1_gemv_sdot4(L.attn_k, d_q8_act_, d_k,     kv_dim,    n_embd, nullptr, stream_);
+            launch_ptq1_gemv_sdot4(L.attn_v, d_q8_act_, d_v,     kv_dim,    n_embd, nullptr, stream_);
+
+            uint16_t* k_cache = d_k_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
+            uint16_t* v_cache = d_v_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
+
+            launch_q_gate_split_norm_rope_dpos(d_qgate, L.attn_q_norm, d_q, d_gate,
+                                               1, n_head, head_dim, rope_dim, d_pos_, theta, eps, stream_);
+            launch_k_norm_rope_kv_write_dpos(d_k, d_v, L.attn_k_norm, k_cache, v_cache,
+                                             1, n_head_kv, head_dim, rope_dim, d_pos_, theta, eps, stream_);
+            launch_gqa_attention_gated_dpos(d_q, d_gate, k_cache, v_cache, d_attn_out,
+                                            1, d_pos_, n_head, n_head_kv, head_dim, attn_scale, stream_);
+
+            launch_hadamard_q8(d_attn_out, L.attn_output_hadamard ? s_inner : nullptr,
+                               d_q8_act_, q_dim, stream_);
+            // Output projection + fused residual add into d_x_
+            launch_ptq1_gemv_sdot4(L.attn_output, d_q8_act_, d_x_, n_embd, q_dim, d_x_, stream_);
+        } else {
+            // Gated DeltaNet layer: write both primal d_norm_ (for alpha/beta) and Q8 d_q8_act_
+            launch_rmsnorm_hadamard_q8(d_x_, L.attn_norm,
+                                       L.attn_qkv_hadamard ? s_embd : nullptr,
+                                       d_norm_, d_q8_act_, n_embd, eps, stream_);
+
+            float* d_qkv_in   = d_buf_a_;
+            float* d_qkv_conv = d_buf_b_;
+            float* d_alpha    = d_buf_b_ + conv_dim;
+            float* d_beta     = d_alpha  + nv;
+            float* d_z        = d_buf_c_;
+            float* d_attn_out = d_buf_c_ + ssm_inner;
+
+            launch_ptq1_gemv_sdot4(L.attn_qkv,  d_q8_act_, d_qkv_in, conv_dim,  n_embd, nullptr, stream_);
+            launch_ptq1_gemv_sdot4(L.attn_gate, d_q8_act_, d_z,      ssm_inner, n_embd, nullptr, stream_);
+            launch_f32_matmul(L.ssm_alpha, d_norm_, d_alpha, 1, nv, n_embd, stream_);
+            launch_f32_matmul(L.ssm_beta,  d_norm_, d_beta,  1, nv, n_embd, stream_);
+
+            float* conv_state = d_conv_state_ + static_cast<size_t>(L.gdn_idx) * conv_layer_stride;
+            float* ssm_state  = d_ssm_state_  + static_cast<size_t>(L.gdn_idx) * ssm_layer_stride;
+
+            launch_ssm_conv1d_silu(d_qkv_in, L.ssm_conv1d, conv_state, d_qkv_conv,
+                                   1, conv_dim, conv_k, stream_);
+            launch_gated_delta_net(d_qkv_conv, d_z, d_alpha, d_beta,
+                                   L.ssm_dt_bias, L.ssm_a, L.ssm_norm,
+                                   ssm_state, d_attn_out,
+                                   1, hd, nk, nv, eps, stream_);
+
+            if (L.ssm_out_gdn_grouped) {
+                launch_hadamard_gdn_grouped_q8(d_attn_out, s_inner, d_q8_act_, hd, nk, rep, stream_);
+            } else {
+                launch_hadamard_q8(d_attn_out, L.ssm_out_hadamard ? s_inner : nullptr,
+                                   d_q8_act_, ssm_inner, stream_);
+            }
+            // Output projection + fused residual add into d_x_
+            launch_ptq1_gemv_sdot4(L.ssm_out, d_q8_act_, d_x_, n_embd, ssm_inner, d_x_, stream_);
+        }
+
+        // Post-attention RMSNorm + Hadamard + Q8 -> Fused gate+up+SwiGLU -> Hadamard+Q8 -> ffn_down + residual
+        launch_rmsnorm_hadamard_q8(d_x_, L.post_attention_norm,
+                                   L.ffn_gate_hadamard ? s_embd : nullptr,
+                                   nullptr, d_q8_act_, n_embd, eps, stream_);
+        launch_ptq1_gemv_gate_up_swiglu_sdot4(L.ffn_gate, L.ffn_up, d_q8_act_, d_buf_a_, n_ff, n_embd, stream_);
+        launch_hadamard_q8(d_buf_a_, L.ffn_down_hadamard ? s_ff : nullptr, d_q8_act_, n_ff, stream_);
+        launch_ptq1_gemv_sdot4(L.ffn_down, d_q8_act_, d_x_, n_embd, n_ff, d_x_, stream_);
+    }
+
+    // 2. Advance device pos + Final RMSNorm/Hadamard/Q8 + LM Head + GPU argmax
+    launch_inc_pos(d_pos_, 1, stream_);
+    launch_rmsnorm_hadamard_q8(d_x_, w_output_norm_,
+                               output_hadamard_ ? s_embd : nullptr,
+                               nullptr, d_q8_act_, n_embd, eps, stream_);
+    launch_ptq1_gemv_sdot4(w_output_, d_q8_act_, d_logits_, n_vocab, n_embd, nullptr, stream_);
+    launch_argmax(d_logits_, d_argmax_, n_vocab, stream_);
+}
+
+bool Engine::forward_decode_one(int32_t token_id, std::string* err) {
+    if (!check_hip(hipMemcpyAsync(d_tokens_, &token_id, sizeof(int32_t),
+                                  hipMemcpyHostToDevice, stream_),
+                   "hipMemcpyAsync(decode_token)", err)) {
+        return false;
+    }
+
+    if (use_graph_ && decode_graph_exec_) {
+        if (!check_hip(hipGraphLaunch(decode_graph_exec_, stream_), "hipGraphLaunch", err)) {
+            return false;
+        }
+        pos_ += 1;
+        return true;
+    }
+
+    // Eager fallback (either --no-graph or graph capture unavailable)
+    emit_decode_step_kernels();
+    pos_ += 1;
+    return check_hip(hipGetLastError(), "forward_decode_one kernel launch", err);
+}
+
+bool Engine::forward_chunk(const int32_t* token_ids, int32_t M, bool compute_logits, std::string* err) {
+    const int n_embd     = static_cast<int>(meta_.n_embd);
+    const int n_ff       = static_cast<int>(meta_.n_ff);
+    const int n_vocab    = static_cast<int>(meta_.n_vocab);
+    const int n_head     = static_cast<int>(meta_.n_head);
+    const int n_head_kv  = static_cast<int>(meta_.n_head_kv);
+    const int head_dim   = static_cast<int>(meta_.head_dim);
+    const int rope_dim   = static_cast<int>(meta_.rope_dim);
+    const int q_dim      = n_head * head_dim;
+    const int kv_dim     = n_head_kv * head_dim;
+    const int hd         = static_cast<int>(meta_.ssm_state_size);
+    const int nk         = static_cast<int>(meta_.ssm_group_count);
+    const int nv         = static_cast<int>(meta_.ssm_dt_rank);
+    const int rep        = nv / nk;
+    const int ssm_inner  = static_cast<int>(meta_.ssm_inner_size);
+    const int conv_dim   = static_cast<int>(meta_.ssm_conv_dim());
+    const int conv_k     = static_cast<int>(meta_.ssm_conv_kernel);
+    const int h_blk      = meta_.hadamard.enabled ? static_cast<int>(meta_.hadamard.block_size) : 1024;
+    const float eps      = meta_.rms_norm_eps;
+    const float theta    = meta_.rope_theta;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    const float* s_embd  = signs_dev(n_embd);
+    const float* s_inner = signs_dev(q_dim);
+    const float* s_ff    = signs_dev(n_ff);
+
+    const size_t kv_layer_stride   = static_cast<size_t>(max_ctx_) * n_head_kv * head_dim;
+    const size_t ssm_layer_stride  = static_cast<size_t>(nv) * hd * hd;
+    const size_t conv_layer_stride = static_cast<size_t>(conv_k - 1) * conv_dim;
+
+    // 0. Token embedding lookup + inverse Prism Hadamard
+    if (!check_hip(hipMemcpyAsync(d_tokens_, token_ids, static_cast<size_t>(M) * sizeof(int32_t),
+                                  hipMemcpyHostToDevice, stream_),
+                   "hipMemcpyAsync(tokens)", err)) {
+        return false;
+    }
+    launch_ptq1_get_rows(w_tok_embd_, d_tokens_, d_x_, M, n_embd, stream_);
+    if (tok_embd_hadamard_inv_) {
+        launch_hadamard_inverse(d_x_, s_embd, d_x_, M, n_embd, h_blk, stream_);
+    }
+
+    // 1. 64 Transformer trunk layers (WMMA prefill path)
+    for (uint32_t il = 0; il < meta_.n_layer; ++il) {
+        const auto& L = layers_[il];
+
+        // Pre-attention RMSNorm
+        launch_rmsnorm(d_x_, L.attn_norm, d_norm_, M, n_embd, eps, stream_);
+
+        // Attention block
+        if (!L.is_recurrent) {
+            const float* mm_in = d_norm_;
+            if (L.attn_q_hadamard) {
+                launch_hadamard_forward(d_norm_, s_embd, d_norm_h_, M, n_embd, h_blk, stream_);
+                mm_in = d_norm_h_;
+            }
+
+            float* d_qgate    = d_buf_a_;
+            float* d_q        = d_buf_b_;
+            float* d_k        = d_buf_b_ + static_cast<size_t>(M) * q_dim;
+            float* d_v        = d_k      + static_cast<size_t>(M) * kv_dim;
+            float* d_gate     = d_buf_c_;
+            float* d_attn_out = d_buf_c_ + static_cast<size_t>(M) * q_dim;
+
+            launch_ptq1_matmul(L.attn_q, mm_in, d_qgate, M, 2 * q_dim, n_embd, d_scratch_q8_, stream_);
+            launch_ptq1_matmul(L.attn_k, mm_in, d_k,     M, kv_dim,    n_embd, d_scratch_q8_, stream_);
+            launch_ptq1_matmul(L.attn_v, mm_in, d_v,     M, kv_dim,    n_embd, d_scratch_q8_, stream_);
+
+            uint16_t* k_cache = d_k_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
+            uint16_t* v_cache = d_v_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
+
+            launch_q_gate_split_norm_rope(d_qgate, L.attn_q_norm, d_q, d_gate,
+                                          M, n_head, head_dim, rope_dim, pos_, theta, eps, stream_);
+            launch_k_norm_rope_kv_write(d_k, d_v, L.attn_k_norm, k_cache, v_cache,
+                                        M, n_head_kv, head_dim, rope_dim, pos_, theta, eps, stream_);
+            launch_gqa_attention_gated(d_q, d_gate, k_cache, v_cache, d_attn_out,
+                                       M, pos_, n_head, n_head_kv, head_dim, attn_scale, stream_);
+
+            if (L.attn_output_hadamard) {
+                launch_hadamard_forward(d_attn_out, s_inner, d_attn_out, M, q_dim, h_blk, stream_);
+            }
+            launch_ptq1_matmul(L.attn_output, d_attn_out, d_proj_, M, n_embd, q_dim, d_scratch_q8_, stream_);
+        } else {
+            const float* mm_in = d_norm_;
+            if (L.attn_qkv_hadamard) {
+                launch_hadamard_forward(d_norm_, s_embd, d_norm_h_, M, n_embd, h_blk, stream_);
+                mm_in = d_norm_h_;
+            }
+
+            float* d_qkv_in     = d_buf_a_;
+            float* d_qkv_conv   = d_buf_b_;
+            float* d_alpha      = d_buf_b_ + static_cast<size_t>(M) * conv_dim;
+            float* d_beta       = d_alpha  + static_cast<size_t>(M) * nv;
+            float* d_z          = d_buf_c_;
+            float* d_attn_out   = d_buf_c_ + static_cast<size_t>(M) * ssm_inner;
+            float* d_attn_out_h = d_buf_d_;
+
+            launch_ptq1_matmul(L.attn_qkv,  mm_in, d_qkv_in, M, conv_dim,  n_embd, d_scratch_q8_, stream_);
+            launch_ptq1_matmul(L.attn_gate, mm_in, d_z,      M, ssm_inner, n_embd, d_scratch_q8_, stream_);
+            launch_f32_matmul(L.ssm_alpha, d_norm_, d_alpha, M, nv, n_embd, stream_);
+            launch_f32_matmul(L.ssm_beta,  d_norm_, d_beta,  M, nv, n_embd, stream_);
+
+            float* conv_state = d_conv_state_ + static_cast<size_t>(L.gdn_idx) * conv_layer_stride;
+            float* ssm_state  = d_ssm_state_  + static_cast<size_t>(L.gdn_idx) * ssm_layer_stride;
+
+            launch_ssm_conv1d_silu(d_qkv_in, L.ssm_conv1d, conv_state, d_qkv_conv,
+                                   M, conv_dim, conv_k, stream_);
+            launch_gated_delta_net(d_qkv_conv, d_z, d_alpha, d_beta,
+                                   L.ssm_dt_bias, L.ssm_a, L.ssm_norm,
+                                   ssm_state, d_attn_out,
+                                   M, hd, nk, nv, eps, stream_);
+
+            const float* out_proj_in = d_attn_out;
+            if (L.ssm_out_gdn_grouped) {
+                launch_hadamard_forward_gdn_grouped(d_attn_out, s_inner, d_attn_out_h,
+                                                    M, hd, nk, rep, h_blk, stream_);
+                out_proj_in = d_attn_out_h;
+            } else if (L.ssm_out_hadamard) {
+                launch_hadamard_forward(d_attn_out, s_inner, d_attn_out_h, M, ssm_inner, h_blk, stream_);
+                out_proj_in = d_attn_out_h;
+            }
+            launch_ptq1_matmul(L.ssm_out, out_proj_in, d_proj_, M, n_embd, ssm_inner, d_scratch_q8_, stream_);
+        }
+
+        // Attention residual
+        launch_add(d_x_, d_proj_, d_x_, M * n_embd, stream_);
+
+        // Post-attention RMSNorm + SwiGLU FFN
+        launch_rmsnorm(d_x_, L.post_attention_norm, d_norm_, M, n_embd, eps, stream_);
+        const float* ffn_in = d_norm_;
+        if (L.ffn_gate_hadamard) {
+            launch_hadamard_forward(d_norm_, s_embd, d_norm_h_, M, n_embd, h_blk, stream_);
+            ffn_in = d_norm_h_;
+        }
+
+        float* d_ffn_gate = d_buf_a_;
+        float* d_ffn_up   = d_buf_b_;
+        launch_ptq1_matmul(L.ffn_gate, ffn_in, d_ffn_gate, M, n_ff, n_embd, d_scratch_q8_, stream_);
+        launch_ptq1_matmul(L.ffn_up,   ffn_in, d_ffn_up,   M, n_ff, n_embd, d_scratch_q8_, stream_);
+        launch_swiglu(d_ffn_gate, d_ffn_up, d_ffn_gate, M * n_ff, stream_);
+
+        if (L.ffn_down_hadamard) {
+            launch_hadamard_forward(d_ffn_gate, s_ff, d_ffn_gate, M, n_ff, h_blk, stream_);
+        }
+        launch_ptq1_matmul(L.ffn_down, d_ffn_gate, d_proj_, M, n_embd, n_ff, d_scratch_q8_, stream_);
+
+        // FFN residual
+        launch_add(d_x_, d_proj_, d_x_, M * n_embd, stream_);
+    }
+
+    pos_ += M;
+    // Keep device pos counter synced for subsequent static HIP Graph decode steps
+    launch_set_pos(d_pos_, pos_, stream_);
+
+    // 2. Final RMSNorm + LM Head (last token only, using fast sdot4 GEMV) + GPU argmax
+    if (compute_logits) {
+        const float* d_last = d_x_ + static_cast<size_t>(M - 1) * n_embd;
+        launch_rmsnorm_hadamard_q8(d_last, w_output_norm_,
+                                   output_hadamard_ ? s_embd : nullptr,
+                                   nullptr, d_q8_act_, n_embd, eps, stream_);
+        launch_ptq1_gemv_sdot4(w_output_, d_q8_act_, d_logits_, n_vocab, n_embd, nullptr, stream_);
+        launch_argmax(d_logits_, d_argmax_, n_vocab, stream_);
+    }
+
+    return check_hip(hipGetLastError(), "forward_chunk kernel launch", err);
+}
+
+int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
+    const int n_vocab = static_cast<int>(meta_.n_vocab);
+
+    // Fast path: greedy argmax already computed on GPU (inside decode graph or prefill)
+    if (params.temp <= 0.0f) {
+        int32_t best = 0;
+        (void)hipMemcpyAsync(&best, d_argmax_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
+        (void)hipStreamSynchronize(stream_);
+        return best;
+    }
+
+    // Stochastic sampling on host: temperature + top-k + min-p + top-p
+    (void)hipMemcpyAsync(h_logits_.data(), d_logits_, static_cast<size_t>(n_vocab) * sizeof(float),
+                         hipMemcpyDeviceToHost, stream_);
+    (void)hipStreamSynchronize(stream_);
+
+    const float inv_temp = 1.0f / params.temp;
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(n_vocab);
+    float max_l = -1e30f;
+    for (int i = 0; i < n_vocab; ++i) {
+        float v = h_logits_[i] * inv_temp;
+        if (v > max_l) max_l = v;
+        cand.emplace_back(v, i);
+    }
+
+    int k = (params.top_k > 0 && params.top_k < n_vocab) ? params.top_k : n_vocab;
+    if (k < n_vocab) {
+        std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(k);
+    }
+    std::sort(cand.begin(), cand.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    // Softmax over top-k candidates
+    double sum_p = 0.0;
+    for (auto& c : cand) {
+        c.first = std::exp(c.first - max_l);
+        sum_p += c.first;
+    }
+    const float inv_sum = static_cast<float>(1.0 / sum_p);
+    for (auto& c : cand) c.first *= inv_sum;
+
+    // Min-p filter
+    if (params.min_p > 0.0f && !cand.empty()) {
+        const float thresh = cand[0].first * params.min_p;
+        size_t keep = 1;
+        while (keep < cand.size() && cand[keep].first >= thresh) ++keep;
+        cand.resize(keep);
+    }
+
+    // Top-p (nucleus) filter
+    if (params.top_p > 0.0f && params.top_p < 1.0f && cand.size() > 1) {
+        float cum = 0.0f;
+        size_t keep = 0;
+        for (; keep < cand.size(); ++keep) {
+            cum += cand[keep].first;
+            if (cum >= params.top_p) {
+                ++keep;
+                break;
+            }
+        }
+        cand.resize(std::max<size_t>(1, keep));
+    }
+
+    // Renormalize & sample
+    double total = 0.0;
+    for (const auto& c : cand) total += c.first;
+    std::uniform_real_distribution<double> dist(0.0, total);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (const auto& c : cand) {
+        acc += c.first;
+        if (r <= acc) return c.second;
+    }
+    return cand.back().second;
+}
+
+} // namespace bonsai
