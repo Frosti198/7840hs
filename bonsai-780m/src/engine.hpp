@@ -32,6 +32,8 @@ struct EngineConfig {
     int32_t         prefill_chunk = 256;
     WeightAllocMode alloc_mode    = WeightAllocMode::ZeroCopy;
     bool            use_graph     = true;
+    bool            enable_mtp    = true;
+    int32_t         mtp_max_draft = 3; // max chained draft tokens (1..3)
     bool            verbose       = false;
 };
 
@@ -59,6 +61,9 @@ public:
         std::vector<uint16_t> v_cache;
         std::vector<float>    ssm_state;
         std::vector<float>    conv_state;
+        std::vector<uint16_t> mtp_k_cache;
+        std::vector<uint16_t> mtp_v_cache;
+        std::vector<float>    h_last;
     };
 
     // Save/restore active KV [0..pos) + GDN/conv state to host RAM (~10 ms)
@@ -73,11 +78,22 @@ public:
     // Sample the next token from the current `d_logits_` / `d_argmax_` buffer.
     int32_t sample(const SamplingParams& params, std::mt19937_64& rng);
 
+    // Lossless MTP speculative decode step (blk.64 draft + multi-col sdot4 verify):
+    //   last_tok: the already-emitted token to feed at current pos_
+    //   draft_k:  number of draft tokens to propose (1..3)
+    //   out_tokens: receives 1..(draft_k+1) verified next tokens
+    bool mtp_step(int32_t last_tok, int32_t draft_k,
+                  const SamplingParams& params, std::mt19937_64& rng,
+                  std::vector<int32_t>& out_tokens,
+                  int32_t& out_drafted, int32_t& out_accepted,
+                  std::string* err = nullptr);
+
     int32_t pos() const noexcept { return pos_; }
     int32_t max_ctx() const noexcept { return max_ctx_; }
     const ModelMeta& meta() const noexcept { return meta_; }
     bool using_zero_copy() const noexcept { return zero_copy_registered_; }
     bool using_graph() const noexcept { return decode_graph_exec_ != nullptr; }
+    bool has_mtp() const noexcept { return has_mtp_; }
     size_t weight_bytes() const noexcept { return total_weight_bytes_; }
 
 private:
@@ -124,8 +140,30 @@ private:
 
     bool forward_chunk(const int32_t* token_ids, int32_t M, bool compute_logits, std::string* err);
     bool forward_decode_one(int32_t token_id, std::string* err);
+    bool forward_verify_batch(const int32_t* token_ids, int32_t M, std::string* err);
+    int32_t mtp_draft_one(int32_t tok_id, const float* d_h_in, float* d_h_out, int32_t mtp_pos);
+    void mtp_kv_fill(const int32_t* next_tokens, const float* d_h_seq, int32_t count, int32_t start_pos);
+    int32_t sample_from_slot(int32_t slot, const SamplingParams& params, std::mt19937_64& rng);
     void emit_decode_step_kernels();
     const float* signs_dev(int32_t width) const noexcept;
+
+    struct MtpWeights {
+        const block_q4_0* eh_proj          = nullptr;
+        const float*      enorm            = nullptr;
+        const float*      hnorm            = nullptr;
+        const float*      shared_head_norm = nullptr;
+        const float*      attn_norm        = nullptr;
+        const float*      post_attn_norm   = nullptr;
+        const block_q4_0* attn_q           = nullptr;
+        const block_q4_0* attn_k           = nullptr;
+        const block_q4_0* attn_v           = nullptr;
+        const block_q4_0* attn_output      = nullptr;
+        const float*      attn_q_norm      = nullptr;
+        const float*      attn_k_norm      = nullptr;
+        const block_q4_0* ffn_gate         = nullptr;
+        const block_q4_0* ffn_up           = nullptr;
+        const block_q4_0* ffn_down         = nullptr;
+    };
 
     ModelMeta meta_;
     int32_t   max_ctx_       = 2048;
@@ -134,7 +172,10 @@ private:
     int32_t   n_fa_layers_   = 0;
     int32_t   n_gdn_layers_  = 0;
     bool      use_graph_     = true;
+    bool      has_mtp_       = false;
+    int32_t   mtp_max_draft_ = 3;
     bool      verbose_       = false;
+    MtpWeights mtp_;
 
     hipStream_t    stream_            = nullptr;
     hipGraphExec_t decode_graph_exec_ = nullptr;
@@ -163,6 +204,15 @@ private:
     float*    d_ssm_state_  = nullptr; // [n_gdn, num_v_heads, hd, hd] FP32
     float*    d_conv_state_ = nullptr; // [n_gdn, conv_kernel - 1, conv_dim] FP32
     int32_t*  d_pos_        = nullptr; // [1] device-resident sequence position for HIP Graph
+
+    // MTP blk.64 state + GDN rollback checkpoints (allocated only when has_mtp_)
+    uint16_t* d_mtp_k_cache_ = nullptr; // [max_ctx, n_head_kv, head_dim] FP16
+    uint16_t* d_mtp_v_cache_ = nullptr; // [max_ctx, n_head_kv, head_dim] FP16
+    float*    d_h_last_      = nullptr; // [n_embd] last trunk hidden state before output_norm
+    float*    d_mtp_h_a_     = nullptr; // [n_embd] ping-pong draft hidden state
+    float*    d_mtp_h_b_     = nullptr; // [n_embd]
+    float*    d_ssm_ckpt_[3]  = {nullptr, nullptr, nullptr}; // per-step GDN rollback ckpts
+    float*    d_conv_ckpt_[3] = {nullptr, nullptr, nullptr}; // per-step conv rollback ckpts
 
     // Activation scratch buffers (sized for prefill_chunk_)
     float*      d_x_          = nullptr; // [max_M, n_embd]

@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -77,6 +78,18 @@ void Engine::release() {
     free_dev(d_conv_state_);
     free_dev(d_pos_);
 
+    free_dev(d_mtp_k_cache_);
+    free_dev(d_mtp_v_cache_);
+    free_dev(d_h_last_);
+    free_dev(d_mtp_h_a_);
+    free_dev(d_mtp_h_b_);
+    for (int i = 0; i < 3; ++i) {
+        free_dev(d_ssm_ckpt_[i]);
+        free_dev(d_conv_ckpt_[i]);
+    }
+    has_mtp_ = false;
+    mtp_     = MtpWeights{};
+
     for (auto& kv : d_signs_) {
         if (kv.second) (void)hipFree(kv.second);
     }
@@ -114,6 +127,7 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     max_ctx_       = std::max<int32_t>(1, cfg.max_ctx);
     prefill_chunk_ = std::max<int32_t>(1, cfg.prefill_chunk);
     use_graph_     = cfg.use_graph;
+    mtp_max_draft_ = std::clamp<int32_t>(cfg.mtp_max_draft, 1, 3);
     verbose_       = cfg.verbose;
     pos_           = 0;
 
@@ -214,7 +228,31 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
         L.ffn_down_hadamard = ti_fd->is_hadamard_folded;
     }
 
-    // Compute total trunk weight bytes
+    // Optional MTP draft layer (blk.64.* Q4_0 + F32 norms)
+    has_mtp_ = false;
+    if (cfg.enable_mtp && gguf.find_tensor("blk.64.nextn.eh_proj.weight") != nullptr) {
+        const uint32_t il = meta_.n_layer; // 64
+        bool ok = true;
+        ok = ok && bind(blk_name(il, "nextn.eh_proj.weight"),          mtp_.eh_proj,          GgmlType::Q4_0);
+        ok = ok && bind(blk_name(il, "nextn.enorm.weight"),            mtp_.enorm,            GgmlType::F32);
+        ok = ok && bind(blk_name(il, "nextn.hnorm.weight"),            mtp_.hnorm,            GgmlType::F32);
+        ok = ok && bind(blk_name(il, "nextn.shared_head_norm.weight"), mtp_.shared_head_norm, GgmlType::F32);
+        ok = ok && bind(blk_name(il, "attn_norm.weight"),              mtp_.attn_norm,        GgmlType::F32);
+        ok = ok && bind(blk_name(il, "post_attention_norm.weight"),    mtp_.post_attn_norm,   GgmlType::F32);
+        ok = ok && bind(blk_name(il, "attn_q.weight"),                 mtp_.attn_q,           GgmlType::Q4_0);
+        ok = ok && bind(blk_name(il, "attn_k.weight"),                 mtp_.attn_k,           GgmlType::Q4_0);
+        ok = ok && bind(blk_name(il, "attn_v.weight"),                 mtp_.attn_v,           GgmlType::Q4_0);
+        ok = ok && bind(blk_name(il, "attn_output.weight"),            mtp_.attn_output,      GgmlType::Q4_0);
+        ok = ok && bind(blk_name(il, "attn_q_norm.weight"),            mtp_.attn_q_norm,      GgmlType::F32);
+        ok = ok && bind(blk_name(il, "attn_k_norm.weight"),            mtp_.attn_k_norm,      GgmlType::F32);
+        ok = ok && bind(blk_name(il, "ffn_gate.weight"),               mtp_.ffn_gate,         GgmlType::Q4_0);
+        ok = ok && bind(blk_name(il, "ffn_up.weight"),                 mtp_.ffn_up,           GgmlType::Q4_0);
+        ok = ok && bind(blk_name(il, "ffn_down.weight"),               mtp_.ffn_down,         GgmlType::Q4_0);
+        if (!ok) return false;
+        has_mtp_ = true;
+    }
+
+    // Compute total trunk (+ optional MTP) weight bytes
     total_weight_bytes_ = 0;
     for (const auto& b : bindings) {
         total_weight_bytes_ += align_up(b.info->nbytes, 256);
@@ -265,9 +303,9 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     const size_t buf_b_cols = std::max({n_ff, q_dim + 2 * kv_dim, conv_dim + 2 * nv});
     const size_t buf_c_cols = 2 * std::max(q_dim, ssm_inner);
     const size_t buf_d_cols = std::max(q_dim, ssm_inner);
-    const int    max_K      = static_cast<int>(std::max({n_embd, n_ff, q_dim, ssm_inner}));
+    const int    max_K      = static_cast<int>(std::max({n_embd, n_ff, q_dim, ssm_inner, 2 * n_embd}));
     const size_t q8_bytes   = ptq1_matmul_scratch_bytes(prefill_chunk_, max_K);
-    const size_t q8_act_sz  = q8_act_blocks_bytes(max_K);
+    const size_t q8_act_sz  = static_cast<size_t>(4) * q8_act_blocks_bytes(max_K);
 
     if (!check_hip(hipMalloc(&d_x_,          M * n_embd * sizeof(float)),     "hipMalloc(d_x)", err)) return false;
     if (!check_hip(hipMalloc(&d_norm_,       M * n_embd * sizeof(float)),     "hipMalloc(d_norm)", err)) return false;
@@ -279,9 +317,22 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     if (!check_hip(hipMalloc(&d_buf_d_,      M * buf_d_cols * sizeof(float)), "hipMalloc(d_buf_d)", err)) return false;
     if (!check_hip(hipMalloc(&d_scratch_q8_, q8_bytes),                       "hipMalloc(d_scratch_q8)", err)) return false;
     if (!check_hip(hipMalloc(&d_q8_act_,     q8_act_sz),                      "hipMalloc(d_q8_act)", err)) return false;
-    if (!check_hip(hipMalloc(&d_logits_,     static_cast<size_t>(meta_.n_vocab) * sizeof(float)), "hipMalloc(d_logits)", err)) return false;
+    if (!check_hip(hipMalloc(&d_logits_,     static_cast<size_t>(4) * meta_.n_vocab * sizeof(float)), "hipMalloc(d_logits)", err)) return false;
     if (!check_hip(hipMalloc(&d_tokens_,     M * sizeof(int32_t)),            "hipMalloc(d_tokens)", err)) return false;
-    if (!check_hip(hipMalloc(&d_argmax_,     sizeof(int32_t)),                "hipMalloc(d_argmax)", err)) return false;
+    if (!check_hip(hipMalloc(&d_argmax_,     static_cast<size_t>(4) * sizeof(int32_t)), "hipMalloc(d_argmax)", err)) return false;
+
+    if (has_mtp_) {
+        const size_t mtp_kv_bytes = kv_layer_elems * sizeof(uint16_t);
+        if (!check_hip(hipMalloc(&d_mtp_k_cache_, mtp_kv_bytes), "hipMalloc(mtp_k_cache)", err)) return false;
+        if (!check_hip(hipMalloc(&d_mtp_v_cache_, mtp_kv_bytes), "hipMalloc(mtp_v_cache)", err)) return false;
+        if (!check_hip(hipMalloc(&d_h_last_,  n_embd * sizeof(float)), "hipMalloc(d_h_last)", err)) return false;
+        if (!check_hip(hipMalloc(&d_mtp_h_a_, n_embd * sizeof(float)), "hipMalloc(d_mtp_h_a)", err)) return false;
+        if (!check_hip(hipMalloc(&d_mtp_h_b_, n_embd * sizeof(float)), "hipMalloc(d_mtp_h_b)", err)) return false;
+        for (int i = 0; i < mtp_max_draft_; ++i) {
+            if (!check_hip(hipMalloc(&d_ssm_ckpt_[i],  ssm_total_bytes),  "hipMalloc(ssm_ckpt)", err)) return false;
+            if (!check_hip(hipMalloc(&d_conv_ckpt_[i], conv_total_bytes), "hipMalloc(conv_ckpt)", err)) return false;
+        }
+    }
 
     // ------------------------------------------------------------------------
     // 3. Map/Upload weights to GPU
@@ -408,6 +459,11 @@ void Engine::reset_state() {
     if (d_ssm_state_)  (void)hipMemsetAsync(d_ssm_state_,  0, ssm_total_bytes,  stream_);
     if (d_conv_state_) (void)hipMemsetAsync(d_conv_state_, 0, conv_total_bytes, stream_);
     if (d_pos_)        launch_set_pos(d_pos_, 0, stream_);
+    if (has_mtp_) {
+        const size_t mtp_kv_bytes = static_cast<size_t>(max_ctx_) * meta_.n_head_kv * meta_.head_dim * sizeof(uint16_t);
+        if (d_mtp_k_cache_) (void)hipMemsetAsync(d_mtp_k_cache_, 0, mtp_kv_bytes, stream_);
+        if (d_mtp_v_cache_) (void)hipMemsetAsync(d_mtp_v_cache_, 0, mtp_kv_bytes, stream_);
+    }
 }
 
 bool Engine::save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& tokens) {
@@ -439,6 +495,14 @@ bool Engine::save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& toke
     }
     if (hipMemcpy(snap.ssm_state.data(),  d_ssm_state_,  ssm_elems  * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
     if (hipMemcpy(snap.conv_state.data(), d_conv_state_, conv_elems * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    if (has_mtp_) {
+        snap.mtp_k_cache.resize(layer_active);
+        snap.mtp_v_cache.resize(layer_active);
+        snap.h_last.resize(meta_.n_embd);
+        if (hipMemcpy(snap.mtp_k_cache.data(), d_mtp_k_cache_, layer_active * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
+        if (hipMemcpy(snap.mtp_v_cache.data(), d_mtp_v_cache_, layer_active * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
+        if (hipMemcpy(snap.h_last.data(), d_h_last_, meta_.n_embd * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    }
     return true;
 }
 
@@ -468,6 +532,11 @@ bool Engine::restore_snapshot(const StateSnapshot& snap) {
     }
     if (hipMemcpy(d_ssm_state_,  snap.ssm_state.data(),  ssm_elems  * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
     if (hipMemcpy(d_conv_state_, snap.conv_state.data(), conv_elems * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+    if (has_mtp_ && snap.mtp_k_cache.size() == layer_active && snap.h_last.size() == meta_.n_embd) {
+        if (hipMemcpy(d_mtp_k_cache_, snap.mtp_k_cache.data(), layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
+        if (hipMemcpy(d_mtp_v_cache_, snap.mtp_v_cache.data(), layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
+        if (hipMemcpy(d_h_last_, snap.h_last.data(), meta_.n_embd * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+    }
 
     pos_ = snap.pos;
     if (d_pos_) launch_set_pos(d_pos_, pos_, stream_);
@@ -488,6 +557,9 @@ bool Engine::forward(const int32_t* token_ids, int32_t n_tokens, std::string* er
 
     // Fast M == 1 decode path: fused sdot4 kernels + static hipGraphExec_t
     if (n_tokens == 1) {
+        if (has_mtp_ && pos_ > 0 && d_h_last_) {
+            mtp_kv_fill(token_ids, d_h_last_, 1, pos_ - 1);
+        }
         return forward_decode_one(token_ids[0], err);
     }
 
@@ -496,6 +568,9 @@ bool Engine::forward(const int32_t* token_ids, int32_t n_tokens, std::string* er
     while (offset < n_tokens) {
         const int32_t chunk = std::min(prefill_chunk_, n_tokens - offset);
         const bool is_last  = (offset + chunk == n_tokens);
+        if (has_mtp_ && pos_ > 0 && d_h_last_) {
+            mtp_kv_fill(token_ids + offset, d_h_last_, 1, pos_ - 1);
+        }
         if (!forward_chunk(token_ids + offset, chunk, is_last, err)) {
             return false;
         }
@@ -622,8 +697,12 @@ void Engine::emit_decode_step_kernels() {
         launch_ptq1_gemv_sdot4(L.ffn_down, d_q8_act_, d_x_, n_embd, n_ff, d_x_, stream_);
     }
 
-    // 2. Advance device pos + Final RMSNorm/Hadamard/Q8 + LM Head + GPU argmax
+    // 2. Advance device pos + save h_last for MTP + Final RMSNorm/Hadamard/Q8 + LM Head + GPU argmax
     launch_inc_pos(d_pos_, 1, stream_);
+    if (has_mtp_ && d_h_last_) {
+        (void)hipMemcpyAsync(d_h_last_, d_x_, static_cast<size_t>(n_embd) * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_);
+    }
     launch_rmsnorm_hadamard_q8(d_x_, w_output_norm_,
                                output_hadamard_ ? s_embd : nullptr,
                                nullptr, d_q8_act_, n_embd, eps, stream_);
@@ -801,9 +880,21 @@ bool Engine::forward_chunk(const int32_t* token_ids, int32_t M, bool compute_log
         launch_add(d_x_, d_proj_, d_x_, M * n_embd, stream_);
     }
 
+    const int32_t base_pos = pos_;
     pos_ += M;
     // Keep device pos counter synced for subsequent static HIP Graph decode steps
     launch_set_pos(d_pos_, pos_, stream_);
+
+    if (has_mtp_) {
+        if (M >= 2) {
+            mtp_kv_fill(token_ids + 1, d_x_, M - 1, base_pos);
+        }
+        if (d_h_last_) {
+            const float* d_last = d_x_ + static_cast<size_t>(M - 1) * n_embd;
+            (void)hipMemcpyAsync(d_h_last_, d_last, static_cast<size_t>(n_embd) * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream_);
+        }
+    }
 
     // 2. Final RMSNorm + LM Head (last token only, using fast sdot4 GEMV) + GPU argmax
     if (compute_logits) {
@@ -818,19 +909,18 @@ bool Engine::forward_chunk(const int32_t* token_ids, int32_t M, bool compute_log
     return check_hip(hipGetLastError(), "forward_chunk kernel launch", err);
 }
 
-int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
+int32_t Engine::sample_from_slot(int32_t slot, const SamplingParams& params, std::mt19937_64& rng) {
     const int n_vocab = static_cast<int>(meta_.n_vocab);
 
-    // Fast path: greedy argmax already computed on GPU (inside decode graph or prefill)
     if (params.temp <= 0.0f) {
         int32_t best = 0;
-        (void)hipMemcpyAsync(&best, d_argmax_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
+        (void)hipMemcpyAsync(&best, d_argmax_ + slot, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
         (void)hipStreamSynchronize(stream_);
         return best;
     }
 
-    // Stochastic sampling on host: temperature + top-k + min-p + top-p
-    (void)hipMemcpyAsync(h_logits_.data(), d_logits_, static_cast<size_t>(n_vocab) * sizeof(float),
+    (void)hipMemcpyAsync(h_logits_.data(), d_logits_ + static_cast<size_t>(slot) * n_vocab,
+                         static_cast<size_t>(n_vocab) * sizeof(float),
                          hipMemcpyDeviceToHost, stream_);
     (void)hipStreamSynchronize(stream_);
 
@@ -853,7 +943,6 @@ int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
     std::sort(cand.begin(), cand.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
 
-    // Softmax over top-k candidates
     double sum_p = 0.0;
     for (auto& c : cand) {
         c.first = std::exp(c.first - max_l);
@@ -862,7 +951,6 @@ int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
     const float inv_sum = static_cast<float>(1.0 / sum_p);
     for (auto& c : cand) c.first *= inv_sum;
 
-    // Min-p filter
     if (params.min_p > 0.0f && !cand.empty()) {
         const float thresh = cand[0].first * params.min_p;
         size_t keep = 1;
@@ -870,7 +958,6 @@ int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
         cand.resize(keep);
     }
 
-    // Top-p (nucleus) filter
     if (params.top_p > 0.0f && params.top_p < 1.0f && cand.size() > 1) {
         float cum = 0.0f;
         size_t keep = 0;
@@ -884,7 +971,6 @@ int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
         cand.resize(std::max<size_t>(1, keep));
     }
 
-    // Renormalize & sample
     double total = 0.0;
     for (const auto& c : cand) total += c.first;
     std::uniform_real_distribution<double> dist(0.0, total);
@@ -895,6 +981,346 @@ int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
         if (r <= acc) return c.second;
     }
     return cand.back().second;
+}
+
+int32_t Engine::sample(const SamplingParams& params, std::mt19937_64& rng) {
+    return sample_from_slot(0, params, rng);
+}
+
+void Engine::mtp_kv_fill(const int32_t* next_tokens, const float* d_h_seq, int32_t count, int32_t start_pos) {
+    if (!has_mtp_ || count <= 0) return;
+    const int n_embd    = static_cast<int>(meta_.n_embd);
+    const int n_head_kv = static_cast<int>(meta_.n_head_kv);
+    const int head_dim  = static_cast<int>(meta_.head_dim);
+    const int rope_dim  = static_cast<int>(meta_.rope_dim);
+    const int kv_dim    = n_head_kv * head_dim;
+    const int h_blk     = meta_.hadamard.enabled ? static_cast<int>(meta_.hadamard.block_size) : 1024;
+    const float eps     = meta_.rms_norm_eps;
+    const float theta   = meta_.rope_theta;
+    const float* s_embd = signs_dev(n_embd);
+
+    for (int32_t off = 0; off < count; off += 4) {
+        const int b = std::min<int>(4, count - off);
+        (void)hipMemcpyAsync(d_tokens_, next_tokens + off, static_cast<size_t>(b) * sizeof(int32_t),
+                             hipMemcpyHostToDevice, stream_);
+        launch_ptq1_get_rows(w_tok_embd_, d_tokens_, d_norm_, b, n_embd, stream_);
+        if (tok_embd_hadamard_inv_) {
+            launch_hadamard_inverse(d_norm_, s_embd, d_norm_, b, n_embd, h_blk, stream_);
+        }
+        launch_mtp_concat_norm_q8(d_norm_, d_h_seq + static_cast<size_t>(off) * n_embd,
+                                  mtp_.enorm, mtp_.hnorm, d_q8_act_, b, n_embd, eps, stream_);
+        launch_q4_0_gemv_sdot4(mtp_.eh_proj, d_q8_act_, d_proj_, b, n_embd, 2 * n_embd, nullptr, stream_);
+        launch_rmsnorm_q8_batch(d_proj_, mtp_.attn_norm, d_q8_act_, b, n_embd, eps, stream_);
+
+        float* d_k = d_buf_b_;
+        float* d_v = d_buf_b_ + static_cast<size_t>(b) * kv_dim;
+        launch_q4_0_gemv_sdot4(mtp_.attn_k, d_q8_act_, d_k, b, kv_dim, n_embd, nullptr, stream_);
+        launch_q4_0_gemv_sdot4(mtp_.attn_v, d_q8_act_, d_v, b, kv_dim, n_embd, nullptr, stream_);
+        launch_k_norm_rope_kv_write(d_k, d_v, mtp_.attn_k_norm, d_mtp_k_cache_, d_mtp_v_cache_,
+                                    b, n_head_kv, head_dim, rope_dim, start_pos + off, theta, eps, stream_);
+    }
+}
+
+int32_t Engine::mtp_draft_one(int32_t tok_id, const float* d_h_in, float* d_h_out, int32_t mtp_pos) {
+    const int n_embd    = static_cast<int>(meta_.n_embd);
+    const int n_ff      = static_cast<int>(meta_.n_ff);
+    const int n_vocab   = static_cast<int>(meta_.n_vocab);
+    const int n_head    = static_cast<int>(meta_.n_head);
+    const int n_head_kv = static_cast<int>(meta_.n_head_kv);
+    const int head_dim  = static_cast<int>(meta_.head_dim);
+    const int rope_dim  = static_cast<int>(meta_.rope_dim);
+    const int q_dim     = n_head * head_dim;
+    const int kv_dim    = n_head_kv * head_dim;
+    const int h_blk     = meta_.hadamard.enabled ? static_cast<int>(meta_.hadamard.block_size) : 1024;
+    const float eps     = meta_.rms_norm_eps;
+    const float theta   = meta_.rope_theta;
+    const float scale   = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const float* s_embd = signs_dev(n_embd);
+
+    (void)hipMemcpyAsync(d_tokens_, &tok_id, sizeof(int32_t), hipMemcpyHostToDevice, stream_);
+    launch_ptq1_get_rows(w_tok_embd_, d_tokens_, d_norm_, 1, n_embd, stream_);
+    if (tok_embd_hadamard_inv_) {
+        launch_hadamard_inverse(d_norm_, s_embd, d_norm_, 1, n_embd, h_blk, stream_);
+    }
+
+    // [RMSNorm(e, enorm) | RMSNorm(h, hnorm)] -> Q8 -> eh_proj -> d_h_out
+    launch_mtp_concat_norm_q8(d_norm_, d_h_in, mtp_.enorm, mtp_.hnorm, d_q8_act_, 1, n_embd, eps, stream_);
+    launch_q4_0_gemv_sdot4(mtp_.eh_proj, d_q8_act_, d_h_out, 1, n_embd, 2 * n_embd, nullptr, stream_);
+
+    // Full Attention (Q4_0, no Hadamard)
+    launch_rmsnorm_q8_batch(d_h_out, mtp_.attn_norm, d_q8_act_, 1, n_embd, eps, stream_);
+    float* d_qgate    = d_buf_a_;
+    float* d_q        = d_buf_b_;
+    float* d_k        = d_buf_b_ + q_dim;
+    float* d_v        = d_k      + kv_dim;
+    float* d_gate     = d_buf_c_;
+    float* d_attn_out = d_buf_c_ + q_dim;
+
+    launch_q4_0_gemv_sdot4(mtp_.attn_q, d_q8_act_, d_qgate, 1, 2 * q_dim, n_embd, nullptr, stream_);
+    launch_q4_0_gemv_sdot4(mtp_.attn_k, d_q8_act_, d_k,     1, kv_dim,    n_embd, nullptr, stream_);
+    launch_q4_0_gemv_sdot4(mtp_.attn_v, d_q8_act_, d_v,     1, kv_dim,    n_embd, nullptr, stream_);
+
+    launch_q_gate_split_norm_rope(d_qgate, mtp_.attn_q_norm, d_q, d_gate,
+                                  1, n_head, head_dim, rope_dim, mtp_pos, theta, eps, stream_);
+    launch_k_norm_rope_kv_write(d_k, d_v, mtp_.attn_k_norm, d_mtp_k_cache_, d_mtp_v_cache_,
+                                1, n_head_kv, head_dim, rope_dim, mtp_pos, theta, eps, stream_);
+    launch_gqa_attention_gated(d_q, d_gate, d_mtp_k_cache_, d_mtp_v_cache_, d_attn_out,
+                               1, mtp_pos, n_head, n_head_kv, head_dim, scale, stream_);
+
+    launch_quantize_q8_act(d_attn_out, d_q8_act_, q_dim, stream_);
+    launch_q4_0_gemv_sdot4(mtp_.attn_output, d_q8_act_, d_h_out, 1, n_embd, q_dim, d_h_out, stream_);
+
+    // SwiGLU FFN (Q4_0, no Hadamard)
+    launch_rmsnorm_q8_batch(d_h_out, mtp_.post_attn_norm, d_q8_act_, 1, n_embd, eps, stream_);
+    launch_q4_0_gemv_gate_up_swiglu_sdot4(mtp_.ffn_gate, mtp_.ffn_up, d_q8_act_, d_buf_a_, 1, n_ff, n_embd, stream_);
+    launch_quantize_q8_act(d_buf_a_, d_q8_act_, n_ff, stream_);
+    launch_q4_0_gemv_sdot4(mtp_.ffn_down, d_q8_act_, d_h_out, 1, n_embd, n_ff, d_h_out, stream_);
+
+    // Shared LM Head (PTQ1_0 with Hadamard!)
+    launch_rmsnorm_hadamard_q8(d_h_out, mtp_.shared_head_norm,
+                               output_hadamard_ ? s_embd : nullptr,
+                               nullptr, d_q8_act_, n_embd, eps, stream_);
+    launch_ptq1_gemv_sdot4(w_output_, d_q8_act_, d_logits_, n_vocab, n_embd, nullptr, stream_);
+    launch_argmax(d_logits_, d_argmax_, n_vocab, stream_);
+
+    int32_t draft_tok = 0;
+    (void)hipMemcpyAsync(&draft_tok, d_argmax_, sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
+    (void)hipStreamSynchronize(stream_);
+    return draft_tok;
+}
+
+bool Engine::forward_verify_batch(const int32_t* token_ids, int32_t M, std::string* err) {
+    const int n_embd     = static_cast<int>(meta_.n_embd);
+    const int n_ff       = static_cast<int>(meta_.n_ff);
+    const int n_vocab    = static_cast<int>(meta_.n_vocab);
+    const int n_head     = static_cast<int>(meta_.n_head);
+    const int n_head_kv  = static_cast<int>(meta_.n_head_kv);
+    const int head_dim   = static_cast<int>(meta_.head_dim);
+    const int rope_dim   = static_cast<int>(meta_.rope_dim);
+    const int q_dim      = n_head * head_dim;
+    const int kv_dim     = n_head_kv * head_dim;
+    const int hd         = static_cast<int>(meta_.ssm_state_size);
+    const int nk         = static_cast<int>(meta_.ssm_group_count);
+    const int nv         = static_cast<int>(meta_.ssm_dt_rank);
+    const int rep        = nv / nk;
+    const int ssm_inner  = static_cast<int>(meta_.ssm_inner_size);
+    const int conv_dim   = static_cast<int>(meta_.ssm_conv_dim());
+    const int conv_k     = static_cast<int>(meta_.ssm_conv_kernel);
+    const int h_blk      = meta_.hadamard.enabled ? static_cast<int>(meta_.hadamard.block_size) : 1024;
+    const float eps      = meta_.rms_norm_eps;
+    const float theta    = meta_.rope_theta;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    const float* s_embd  = signs_dev(n_embd);
+    const float* s_inner = signs_dev(q_dim);
+    const float* s_ff    = signs_dev(n_ff);
+
+    const size_t kv_layer_stride   = static_cast<size_t>(max_ctx_) * n_head_kv * head_dim;
+    const size_t ssm_layer_stride  = static_cast<size_t>(nv) * hd * hd;
+    const size_t conv_layer_stride = static_cast<size_t>(conv_k - 1) * conv_dim;
+
+    if (!check_hip(hipMemcpyAsync(d_tokens_, token_ids, static_cast<size_t>(M) * sizeof(int32_t),
+                                  hipMemcpyHostToDevice, stream_),
+                   "hipMemcpyAsync(verify_tokens)", err)) {
+        return false;
+    }
+
+    // 0. Embedding lookup + inverse Prism Hadamard
+    launch_ptq1_get_rows(w_tok_embd_, d_tokens_, d_x_, M, n_embd, stream_);
+    if (tok_embd_hadamard_inv_) {
+        launch_hadamard_inverse(d_x_, s_embd, d_x_, M, n_embd, h_blk, stream_);
+    }
+
+    const int base_pos = pos_;
+
+    // 1. 64 Transformer layers reading PTQ1_0 weights ONCE for all M tokens!
+    for (uint32_t il = 0; il < meta_.n_layer; ++il) {
+        const auto& L = layers_[il];
+
+        if (!L.is_recurrent) {
+            launch_rmsnorm_hadamard_q8_batch(d_x_, L.attn_norm,
+                                             L.attn_q_hadamard ? s_embd : nullptr,
+                                             nullptr, d_q8_act_, M, n_embd, eps, stream_);
+
+            float* d_qgate    = d_buf_a_;
+            float* d_q        = d_buf_b_;
+            float* d_k        = d_buf_b_ + static_cast<size_t>(M) * q_dim;
+            float* d_v        = d_k      + static_cast<size_t>(M) * kv_dim;
+            float* d_gate     = d_buf_c_;
+            float* d_attn_out = d_buf_c_ + static_cast<size_t>(M) * q_dim;
+
+            launch_ptq1_gemv_sdot4_multi(L.attn_q, d_q8_act_, d_qgate, M, 2 * q_dim, n_embd, nullptr, stream_);
+            launch_ptq1_gemv_sdot4_multi(L.attn_k, d_q8_act_, d_k,     M, kv_dim,    n_embd, nullptr, stream_);
+            launch_ptq1_gemv_sdot4_multi(L.attn_v, d_q8_act_, d_v,     M, kv_dim,    n_embd, nullptr, stream_);
+
+            uint16_t* k_cache = d_k_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
+            uint16_t* v_cache = d_v_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
+
+            launch_q_gate_split_norm_rope(d_qgate, L.attn_q_norm, d_q, d_gate,
+                                          M, n_head, head_dim, rope_dim, base_pos, theta, eps, stream_);
+            launch_k_norm_rope_kv_write(d_k, d_v, L.attn_k_norm, k_cache, v_cache,
+                                        M, n_head_kv, head_dim, rope_dim, base_pos, theta, eps, stream_);
+            launch_gqa_attention_gated(d_q, d_gate, k_cache, v_cache, d_attn_out,
+                                       M, base_pos, n_head, n_head_kv, head_dim, attn_scale, stream_);
+
+            launch_hadamard_q8_batch(d_attn_out, L.attn_output_hadamard ? s_inner : nullptr,
+                                     d_q8_act_, M, q_dim, stream_);
+            launch_ptq1_gemv_sdot4_multi(L.attn_output, d_q8_act_, d_x_, M, n_embd, q_dim, d_x_, stream_);
+        } else {
+            launch_rmsnorm_hadamard_q8_batch(d_x_, L.attn_norm,
+                                             L.attn_qkv_hadamard ? s_embd : nullptr,
+                                             d_norm_, d_q8_act_, M, n_embd, eps, stream_);
+
+            float* d_qkv_in   = d_buf_a_;
+            float* d_qkv_conv = d_buf_b_;
+            float* d_alpha    = d_buf_b_ + static_cast<size_t>(M) * conv_dim;
+            float* d_beta     = d_alpha  + static_cast<size_t>(M) * nv;
+            float* d_z        = d_buf_c_;
+            float* d_attn_out = d_buf_c_ + static_cast<size_t>(M) * ssm_inner;
+
+            launch_ptq1_gemv_sdot4_multi(L.attn_qkv,  d_q8_act_, d_qkv_in, M, conv_dim,  n_embd, nullptr, stream_);
+            launch_ptq1_gemv_sdot4_multi(L.attn_gate, d_q8_act_, d_z,      M, ssm_inner, n_embd, nullptr, stream_);
+            launch_f32_matmul(L.ssm_alpha, d_norm_, d_alpha, M, nv, n_embd, stream_);
+            launch_f32_matmul(L.ssm_beta,  d_norm_, d_beta,  M, nv, n_embd, stream_);
+
+            const size_t ssm_off  = static_cast<size_t>(L.gdn_idx) * ssm_layer_stride;
+            const size_t conv_off = static_cast<size_t>(L.gdn_idx) * conv_layer_stride;
+            float* conv_state = d_conv_state_ + conv_off;
+            float* ssm_state  = d_ssm_state_  + ssm_off;
+
+            // Step token-by-token so we can checkpoint GDN+Conv state after steps 0..M-2 for exact rollback
+            for (int j = 0; j < M; ++j) {
+                launch_ssm_conv1d_silu(d_qkv_in + static_cast<size_t>(j) * conv_dim,
+                                       L.ssm_conv1d, conv_state,
+                                       d_qkv_conv + static_cast<size_t>(j) * conv_dim,
+                                       1, conv_dim, conv_k, stream_);
+                launch_gated_delta_net(d_qkv_conv + static_cast<size_t>(j) * conv_dim,
+                                       d_z        + static_cast<size_t>(j) * ssm_inner,
+                                       d_alpha    + static_cast<size_t>(j) * nv,
+                                       d_beta     + static_cast<size_t>(j) * nv,
+                                       L.ssm_dt_bias, L.ssm_a, L.ssm_norm,
+                                       ssm_state,
+                                       d_attn_out + static_cast<size_t>(j) * ssm_inner,
+                                       1, hd, nk, nv, eps, stream_);
+                if (j < M - 1 && j < mtp_max_draft_) {
+                    (void)hipMemcpyAsync(d_ssm_ckpt_[j] + ssm_off, ssm_state,
+                                         ssm_layer_stride * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+                    (void)hipMemcpyAsync(d_conv_ckpt_[j] + conv_off, conv_state,
+                                         conv_layer_stride * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+                }
+            }
+
+            if (L.ssm_out_gdn_grouped) {
+                launch_hadamard_gdn_grouped_q8_batch(d_attn_out, s_inner, d_q8_act_, M, hd, nk, rep, stream_);
+            } else {
+                launch_hadamard_q8_batch(d_attn_out, L.ssm_out_hadamard ? s_inner : nullptr,
+                                         d_q8_act_, M, ssm_inner, stream_);
+            }
+            launch_ptq1_gemv_sdot4_multi(L.ssm_out, d_q8_act_, d_x_, M, n_embd, ssm_inner, d_x_, stream_);
+        }
+
+        // SwiGLU FFN reading ffn_gate/ffn_up/ffn_down ONCE for all M tokens!
+        launch_rmsnorm_hadamard_q8_batch(d_x_, L.post_attention_norm,
+                                         L.ffn_gate_hadamard ? s_embd : nullptr,
+                                         nullptr, d_q8_act_, M, n_embd, eps, stream_);
+        launch_ptq1_gemv_gate_up_swiglu_sdot4_multi(L.ffn_gate, L.ffn_up, d_q8_act_, d_buf_a_, M, n_ff, n_embd, stream_);
+        launch_hadamard_q8_batch(d_buf_a_, L.ffn_down_hadamard ? s_ff : nullptr, d_q8_act_, M, n_ff, stream_);
+        launch_ptq1_gemv_sdot4_multi(L.ffn_down, d_q8_act_, d_x_, M, n_embd, n_ff, d_x_, stream_);
+    }
+
+    // 2. Final RMSNorm + LM Head for ALL M tokens (reads output.weight ONCE!) + argmax per slot
+    launch_rmsnorm_hadamard_q8_batch(d_x_, w_output_norm_,
+                                     output_hadamard_ ? s_embd : nullptr,
+                                     nullptr, d_q8_act_, M, n_embd, eps, stream_);
+    launch_ptq1_gemv_sdot4_multi(w_output_, d_q8_act_, d_logits_, M, n_vocab, n_embd, nullptr, stream_);
+    for (int j = 0; j < M; ++j) {
+        launch_argmax(d_logits_ + static_cast<size_t>(j) * n_vocab, d_argmax_ + j, n_vocab, stream_);
+    }
+
+    return check_hip(hipGetLastError(), "forward_verify_batch", err);
+}
+
+bool Engine::mtp_step(int32_t last_tok, int32_t draft_k,
+                      const SamplingParams& params, std::mt19937_64& rng,
+                      std::vector<int32_t>& out_tokens,
+                      int32_t& out_drafted, int32_t& out_accepted,
+                      std::string* err) {
+    out_tokens.clear();
+    out_drafted  = 0;
+    out_accepted = 0;
+
+    // Fallback to standard 1-token decode if MTP unavailable or near ctx end
+    const int32_t avail = max_ctx_ - pos_ - 1;
+    const int32_t K = has_mtp_ ? std::min<int32_t>({draft_k, mtp_max_draft_, avail}) : 0;
+    if (K <= 0 || pos_ <= 0) {
+        if (!forward_decode_one(last_tok, err)) return false;
+        out_tokens.push_back(sample_from_slot(0, params, rng));
+        return true;
+    }
+
+    // 1. Draft K tokens via blk.64 (chaining h_draft)
+    int32_t verify_toks[4];
+    verify_toks[0] = last_tok;
+
+    const float* cur_h = d_h_last_;
+    int32_t cur_tok    = last_tok;
+    for (int k = 0; k < K; ++k) {
+        float* next_h = (k & 1) ? d_mtp_h_b_ : d_mtp_h_a_;
+        int32_t d_tok = mtp_draft_one(cur_tok, cur_h, next_h, pos_ - 1 + k);
+        verify_toks[k + 1] = d_tok;
+        cur_h   = next_h;
+        cur_tok = d_tok;
+    }
+    out_drafted = K;
+
+    // 2. Verify all M = K + 1 tokens in ONE 64-layer trunk pass
+    const int32_t M = K + 1;
+    const int32_t base_pos = pos_;
+    if (!forward_verify_batch(verify_toks, M, err)) return false;
+
+    // 3. Exact lossless verification (greedy argmax or exact target draw)
+    int32_t accepted = 0;
+    int32_t final_tok = 0;
+    for (int j = 0; j < K; ++j) {
+        int32_t target_tok = sample_from_slot(j, params, rng);
+        if (target_tok == verify_toks[j + 1]) {
+            out_tokens.push_back(target_tok);
+            ++accepted;
+        } else {
+            final_tok = target_tok;
+            out_tokens.push_back(final_tok);
+            break;
+        }
+    }
+    if (accepted == K) {
+        // All K drafts accepted -> bonus token from slot K!
+        final_tok = sample_from_slot(K, params, rng);
+        out_tokens.push_back(final_tok);
+    }
+    out_accepted = accepted;
+
+    // 4. Commit exact state: advance pos_ and rollback GDN+Conv if accepted < K
+    pos_ = base_pos + accepted + 1;
+    launch_set_pos(d_pos_, pos_, stream_);
+
+    if (accepted < K) {
+        const size_t ssm_total_bytes  = static_cast<size_t>(n_gdn_layers_) * meta_.ssm_dt_rank * meta_.ssm_state_size * meta_.ssm_state_size * sizeof(float);
+        const size_t conv_total_bytes = static_cast<size_t>(n_gdn_layers_) * (meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim() * sizeof(float);
+        (void)hipMemcpyAsync(d_ssm_state_,  d_ssm_ckpt_[accepted],  ssm_total_bytes,  hipMemcpyDeviceToDevice, stream_);
+        (void)hipMemcpyAsync(d_conv_state_, d_conv_ckpt_[accepted], conv_total_bytes, hipMemcpyDeviceToDevice, stream_);
+    }
+
+    // Save exact trunk hidden state h_{pos_-1} for next MTP draft step
+    const int n_embd = static_cast<int>(meta_.n_embd);
+    (void)hipMemcpyAsync(d_h_last_, d_x_ + static_cast<size_t>(accepted) * n_embd,
+                         static_cast<size_t>(n_embd) * sizeof(float), hipMemcpyDeviceToDevice, stream_);
+
+    // Keep blk.64 KV cache exact for any newly accepted trunk steps (if accepted >= 1, refresh pos base_pos..base_pos+accepted-1)
+    if (accepted >= 1) {
+        mtp_kv_fill(verify_toks + 1, d_x_, accepted, base_pos);
+    }
+
+    return true;
 }
 
 } // namespace bonsai

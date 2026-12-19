@@ -43,6 +43,8 @@ void print_usage(const char* prog) {
         "  --zero-copy            Use zero-copy hipHostRegister on mmap (default)\n"
         "  --device-alloc         Use hipMalloc arena + MADV_DONTNEED instead of zero-copy\n"
         "  --no-graph             Disable static HIP Graph capture on decode\n"
+        "  --mtp-draft <0..3>     MTP speculative draft tokens per step (default: 1, 0=off)\n"
+        "  --no-mtp               Disable MTP speculative decoding\n"
         "  --server               Run OpenAI-compatible HTTP/SSE server + WebUI\n"
         "  --host <ip>            Server bind host (default: 127.0.0.1)\n"
         "  --port <int>           Server bind port (default: 8765)\n"
@@ -70,6 +72,7 @@ int main(int argc, char** argv) {
     bool    show_tokens = false;
     bool    verbose     = false;
     bool    use_graph   = true;
+    int32_t mtp_draft   = 1;
     bool    server_mode = false;
     std::string host    = "127.0.0.1";
     int     port        = 8765;
@@ -119,6 +122,10 @@ int main(int argc, char** argv) {
             alloc_mode = bonsai::WeightAllocMode::DeviceAlloc;
         } else if (arg == "--no-graph") {
             use_graph = false;
+        } else if (arg == "--mtp-draft") {
+            mtp_draft = std::max(0, std::min(3, std::atoi(need_val(arg.c_str()))));
+        } else if (arg == "--no-mtp") {
+            mtp_draft = 0;
         } else if (arg == "--server") {
             server_mode = true;
         } else if (arg == "--host") {
@@ -175,10 +182,12 @@ int main(int argc, char** argv) {
 
     // 3. Init GPU Engine
     bonsai::EngineConfig cfg;
-    cfg.max_ctx    = max_ctx;
-    cfg.alloc_mode = alloc_mode;
-    cfg.use_graph  = use_graph;
-    cfg.verbose    = verbose;
+    cfg.max_ctx       = max_ctx;
+    cfg.alloc_mode    = alloc_mode;
+    cfg.use_graph     = use_graph;
+    cfg.enable_mtp    = (mtp_draft > 0);
+    cfg.mtp_max_draft = std::max(1, mtp_draft);
+    cfg.verbose       = verbose;
 
     bonsai::Engine engine;
     if (!engine.init(gguf, cfg, &err)) {
@@ -200,6 +209,7 @@ int main(int argc, char** argv) {
         scfg.default_sampling   = sp;
         scfg.default_max_tokens = max_tokens > 0 ? max_tokens : 2048;
         scfg.default_thinking   = !no_think;
+        scfg.mtp_draft          = mtp_draft;
         return bonsai::run_http_server(engine, tok, scfg);
     }
 
@@ -239,38 +249,72 @@ int main(int argc, char** argv) {
 
     // 6. Decode loop
     int32_t n_generated = 0;
-    int32_t n_decode_steps = 0;
+    int32_t n_mtp_steps = 0;
+    int32_t total_drafted = 0;
+    int32_t total_accepted = 0;
+    const bool use_mtp = (mtp_draft > 0 && engine.has_mtp());
+    std::vector<int32_t> step_toks;
     const auto t_dec0 = Clock::now();
 
-    while (n_generated < max_tokens) {
-        if (!ignore_eos && tok.is_eog(next_tok)) {
-            break;
-        }
-        gen_ids.push_back(next_tok);
-        const std::string piece = tok.decode_token(next_tok, false);
+    auto emit_tok = [&](int32_t t) -> bool {
+        if (!ignore_eos && tok.is_eog(t)) return false;
+        gen_ids.push_back(t);
+        const std::string piece = tok.decode_token(t, false);
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
         ++n_generated;
+        return true;
+    };
 
-        if (n_generated >= max_tokens || engine.pos() >= max_ctx) {
-            break;
-        }
+    while (n_generated < max_tokens) {
+        if (!emit_tok(next_tok)) break;
+        if (n_generated >= max_tokens || engine.pos() >= max_ctx) break;
 
-        if (!engine.forward(&next_tok, 1, &err)) {
-            std::fprintf(stderr, "\nError in decode: %s\n", err.c_str());
-            return 1;
+        if (use_mtp) {
+            int32_t drafted = 0, accepted = 0;
+            if (!engine.mtp_step(next_tok, mtp_draft, sp, rng, step_toks, drafted, accepted, &err)) {
+                std::fprintf(stderr, "\nError in MTP decode: %s\n", err.c_str());
+                return 1;
+            }
+            total_drafted  += drafted;
+            total_accepted += accepted;
+            ++n_mtp_steps;
+
+            bool stop = false;
+            for (size_t i = 0; i + 1 < step_toks.size(); ++i) {
+                if (n_generated >= max_tokens || !emit_tok(step_toks[i])) {
+                    stop = true;
+                    break;
+                }
+            }
+            if (stop || n_generated >= max_tokens) break;
+            next_tok = step_toks.back();
+        } else {
+            if (!engine.forward(&next_tok, 1, &err)) {
+                std::fprintf(stderr, "\nError in decode: %s\n", err.c_str());
+                return 1;
+            }
+            next_tok = engine.sample(sp, rng);
         }
-        next_tok = engine.sample(sp, rng);
-        ++n_decode_steps;
     }
 
     const auto t_dec1 = Clock::now();
     const double dec_sec = elapsed_sec(t_dec0, t_dec1);
-    const double dec_tps = (n_decode_steps > 0 && dec_sec > 0.0)
-        ? static_cast<double>(n_decode_steps) / dec_sec
+    const int32_t n_decode_toks = std::max<int32_t>(0, n_generated - 1);
+    const double dec_tps = (n_decode_toks > 0 && dec_sec > 0.0)
+        ? static_cast<double>(n_decode_toks) / dec_sec
         : 0.0;
 
-    std::printf("\n[ Prompt: %.2f t/s | Decode: %.2f t/s ]\n", pf_tps, dec_tps);
+    if (use_mtp && total_drafted > 0) {
+        const double acc_pct = 100.0 * static_cast<double>(total_accepted) / static_cast<double>(total_drafted);
+        const double tok_per_step = n_mtp_steps > 0
+            ? static_cast<double>(total_accepted + n_mtp_steps) / static_cast<double>(n_mtp_steps)
+            : 1.0;
+        std::printf("\n[ Prompt: %.2f t/s | Decode: %.2f t/s | MTP(K=%d): %.1f%% accept (%.2f tok/step) ]\n",
+                    pf_tps, dec_tps, mtp_draft, acc_pct, tok_per_step);
+    } else {
+        std::printf("\n[ Prompt: %.2f t/s | Decode: %.2f t/s ]\n", pf_tps, dec_tps);
+    }
 
     if (show_tokens) {
         std::fprintf(stderr, "[tokens] (%zu):", gen_ids.size());

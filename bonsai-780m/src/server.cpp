@@ -988,7 +988,6 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             const double pf_tps = pf_sec > 0.0 ? static_cast<double>(new_prompt_n) / pf_sec : 0.0;
 
             int32_t n_gen = 0;
-            int32_t n_dec = 0;
             bool in_think     = enable_thinking;
             bool in_tool_call = false;
             std::string utf8_pending;
@@ -1078,11 +1077,14 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             };
 
             const auto t_dec0 = Clock::now();
+            const bool use_mtp = (cfg.mtp_draft > 0 && engine.has_mtp());
+            int32_t mtp_drafted = 0;
+            int32_t mtp_accepted = 0;
+            std::vector<int32_t> step_toks;
 
-            while (n_gen < max_tokens && client_alive) {
-                if (tok.is_eog(next_tok)) break;
-
-                std::string piece = tok.decode_token(next_tok, false);
+            auto emit_gen_tok = [&](int32_t t) -> bool {
+                if (tok.is_eog(t)) return false;
+                std::string piece = tok.decode_token(t, false);
                 utf8_pending += piece;
                 size_t ready = complete_utf8_prefix_len(utf8_pending);
                 if (ready > 0) {
@@ -1091,12 +1093,37 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
                     process_text(chunk);
                 }
                 ++n_gen;
+                return client_alive;
+            };
 
+            while (n_gen < max_tokens && client_alive) {
+                if (!emit_gen_tok(next_tok)) break;
                 if (n_gen >= max_tokens || engine.pos() >= engine.max_ctx()) break;
-                if (!engine.forward(&next_tok, 1, &err)) break;
-                cached_tokens.push_back(next_tok);
-                next_tok = engine.sample(sp, rng);
-                ++n_dec;
+
+                if (use_mtp) {
+                    int32_t d = 0, a = 0;
+                    if (!engine.mtp_step(next_tok, cfg.mtp_draft, sp, rng, step_toks, d, a, &err)) break;
+                    mtp_drafted  += d;
+                    mtp_accepted += a;
+                    cached_tokens.push_back(next_tok);
+                    for (size_t i = 0; i + 1 < step_toks.size(); ++i) {
+                        cached_tokens.push_back(step_toks[i]);
+                    }
+
+                    bool stop = false;
+                    for (size_t i = 0; i + 1 < step_toks.size(); ++i) {
+                        if (n_gen >= max_tokens || !emit_gen_tok(step_toks[i])) {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if (stop || n_gen >= max_tokens || !client_alive) break;
+                    next_tok = step_toks.back();
+                } else {
+                    if (!engine.forward(&next_tok, 1, &err)) break;
+                    cached_tokens.push_back(next_tok);
+                    next_tok = engine.sample(sp, rng);
+                }
             }
 
             if (!utf8_pending.empty()) process_text(utf8_pending);
@@ -1116,15 +1143,22 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
 
             const auto t_dec1 = Clock::now();
             const double dec_sec = elapsed_sec(t_dec0, t_dec1);
-            const double dec_tps = (n_dec > 0 && dec_sec > 0.0) ? static_cast<double>(n_dec) / dec_sec : 0.0;
+            const int32_t n_dec_eff = std::max<int32_t>(0, n_gen - 1);
+            const double dec_tps = (n_dec_eff > 0 && dec_sec > 0.0) ? static_cast<double>(n_dec_eff) / dec_sec : 0.0;
 
             if (cached_tokens.size() >= 1024 && engine.pos() == static_cast<int32_t>(cached_tokens.size())) {
                 (void)engine.save_snapshot(last_long_snap, cached_tokens);
             }
 
-            std::fprintf(stderr, "[req #%llu] pp=%d (reused=%zu, %.1f t/s) | tg=%d (%.1f t/s) | tools=%zu\n",
-                         static_cast<unsigned long long>(req_counter), new_prompt_n, reuse_n, pf_tps,
-                         n_gen, dec_tps, parsed_tool_calls.size());
+            if (use_mtp && mtp_drafted > 0) {
+                std::fprintf(stderr, "[req #%llu] pp=%d (reused=%zu, %.1f t/s) | tg=%d (%.1f t/s, mtp=%.0f%%) | tools=%zu\n",
+                             static_cast<unsigned long long>(req_counter), new_prompt_n, reuse_n, pf_tps,
+                             n_gen, dec_tps, 100.0 * mtp_accepted / mtp_drafted, parsed_tool_calls.size());
+            } else {
+                std::fprintf(stderr, "[req #%llu] pp=%d (reused=%zu, %.1f t/s) | tg=%d (%.1f t/s) | tools=%zu\n",
+                             static_cast<unsigned long long>(req_counter), new_prompt_n, reuse_n, pf_tps,
+                             n_gen, dec_tps, parsed_tool_calls.size());
+            }
             std::fflush(stderr);
 
             const char* finish_reason = parsed_tool_calls.empty() ? "stop" : "tool_calls";

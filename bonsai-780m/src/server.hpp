@@ -15,6 +15,7 @@ struct ServerConfig {
     SamplingParams default_sampling;
     int32_t        default_max_tokens = 2048;
     bool           default_thinking   = true;
+    int32_t        mtp_draft          = 1;
 };
 
 // Blocking HTTP/SSE server with embedded Nord WebUI + OpenAI-compatible API:

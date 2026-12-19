@@ -739,6 +739,164 @@ __global__ __launch_bounds__(512, 2) void k_hadamard_gdn_grouped_q8_1024(
     quantize_lds_1024_to_q8(s, 0.03125f, q8_out + blk * 32, tid);
 }
 
+// Batch (M >= 1) fused RMSNorm -> optional norm_out -> Hadamard(1024) -> Q8ActBlock
+__global__ __launch_bounds__(512, 2) void k_rmsnorm_hadamard_q8_batch(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ signs,
+    float* __restrict__ norm_out,
+    Q8ActBlock* __restrict__ q8_out,
+    int M, int D, float eps)
+{
+    __shared__ float s_wave[16];
+    __shared__ float s[1024];
+
+    const int m    = blockIdx.x;
+    if (m >= M) return;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* xm = x + static_cast<int64_t>(m) * D;
+    float* nm       = norm_out ? (norm_out + static_cast<int64_t>(m) * D) : nullptr;
+    Q8ActBlock* qm  = q8_out + static_cast<int64_t>(m) * (D / 32);
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < D; i += 512) {
+        const float v = xm[i];
+        sum_sq = __builtin_fmaf(v, v, sum_sq);
+    }
+    sum_sq = wave32_sum(sum_sq);
+    if (lane == 0) s_wave[wid] = sum_sq;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 16) ? s_wave[lane] : 0.0f;
+        t = wave32_sum(t);
+        if (lane == 0) s_wave[0] = rsqrtf(t / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_wave[0];
+
+    const int nblk = D / 1024;
+    for (int blk = 0; blk < nblk; ++blk) {
+        const int col0 = blk * 1024 + tid;
+        const int col1 = col0 + 512;
+        float n0 = xm[col0] * inv_rms * weight[col0];
+        float n1 = xm[col1] * inv_rms * weight[col1];
+        if (nm != nullptr) { nm[col0] = n0; nm[col1] = n1; }
+        if (signs != nullptr) { n0 *= signs[col0]; n1 *= signs[col1]; }
+        s[tid]       = n0;
+        s[tid + 512] = n1;
+        __syncthreads();
+        fwht_1024_lds(s, tid);
+        quantize_lds_1024_to_q8(s, 0.03125f, qm + blk * 32, tid);
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(512, 2) void k_hadamard_q8_1024_batch(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    Q8ActBlock* __restrict__ q8_out,
+    int M, int K)
+{
+    __shared__ float s[1024];
+    const int blk  = blockIdx.x;
+    const int m    = blockIdx.y;
+    if (m >= M) return;
+    const int tid  = threadIdx.x;
+    const int col0 = blk * 1024 + tid;
+    const int col1 = col0 + 512;
+    const float* xm = x + static_cast<int64_t>(m) * K;
+    float v0 = xm[col0];
+    float v1 = xm[col1];
+    if (signs != nullptr) { v0 *= signs[col0]; v1 *= signs[col1]; }
+    s[tid]       = v0;
+    s[tid + 512] = v1;
+    __syncthreads();
+    fwht_1024_lds(s, tid);
+    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + static_cast<int64_t>(m) * (K / 32) + blk * 32, tid);
+}
+
+__global__ __launch_bounds__(512, 2) void k_hadamard_gdn_grouped_q8_1024_batch(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    Q8ActBlock* __restrict__ q8_out,
+    int M, int hd, int nk, int rep)
+{
+    __shared__ float s[1024];
+    const int blk = blockIdx.x;
+    const int m   = blockIdx.y;
+    if (m >= M) return;
+    const int K    = hd * nk * rep;
+    const int tid  = threadIdx.x;
+    const int col0 = blk * 1024 + tid;
+    const int col1 = col0 + 512;
+    const float* xm = x + static_cast<int64_t>(m) * K;
+    auto map_src_col = [hd, nk, rep](int dst_col) -> int {
+        const int d     = dst_col % hd;
+        const int dst_h = dst_col / hd;
+        const int ik    = dst_h / rep;
+        const int ir    = dst_h % rep;
+        const int src_h = ik + nk * ir;
+        return d + hd * src_h;
+    };
+    float v0 = xm[map_src_col(col0)];
+    float v1 = xm[map_src_col(col1)];
+    if (signs != nullptr) { v0 *= signs[col0]; v1 *= signs[col1]; }
+    s[tid]       = v0;
+    s[tid + 512] = v1;
+    __syncthreads();
+    fwht_1024_lds(s, tid);
+    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + static_cast<int64_t>(m) * (K / 32) + blk * 32, tid);
+}
+
+// MTP blk.64 RMSNorm -> Q8ActBlock (no Hadamard, for Q4_0 matmuls)
+__global__ __launch_bounds__(512, 2) void k_rmsnorm_q8_batch(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    Q8ActBlock* __restrict__ q8_out,
+    int M, int D, int q8_row_stride, int q8_col_offset, float eps)
+{
+    __shared__ float s_wave[16];
+    __shared__ float s[1024];
+    const int m    = blockIdx.x;
+    if (m >= M) return;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* xm = x + static_cast<int64_t>(m) * D;
+    Q8ActBlock* qm  = q8_out + static_cast<int64_t>(m) * q8_row_stride + q8_col_offset;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < D; i += 512) {
+        const float v = xm[i];
+        sum_sq = __builtin_fmaf(v, v, sum_sq);
+    }
+    sum_sq = wave32_sum(sum_sq);
+    if (lane == 0) s_wave[wid] = sum_sq;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 16) ? s_wave[lane] : 0.0f;
+        t = wave32_sum(t);
+        if (lane == 0) s_wave[0] = rsqrtf(t / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_wave[0];
+
+    const int nblk = D / 1024;
+    for (int blk = 0; blk < nblk; ++blk) {
+        const int col0 = blk * 1024 + tid;
+        const int col1 = col0 + 512;
+        s[tid]       = xm[col0] * inv_rms * weight[col0];
+        s[tid + 512] = xm[col1] * inv_rms * weight[col1];
+        __syncthreads();
+        quantize_lds_1024_to_q8(s, 1.0f, qm + blk * 32, tid);
+        __syncthreads();
+    }
+}
+
 __global__ void k_set_pos(int32_t* d_pos, int32_t val) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *d_pos = val;
 }
@@ -1154,6 +1312,80 @@ void launch_gqa_attention_gated_dpos(
     k_gqa_attention_gated_dpos<<<grid, head_dim, 0, stream>>>(
         Q, gate, K_cache, V_cache, out,
         M, d_pos, n_head, n_kv_head, head_dim, scale);
+}
+
+void launch_rmsnorm_hadamard_q8_batch(
+    const float* x,
+    const float* weight,
+    const float* signs,
+    float* norm_out,
+    Q8ActBlock* q8_out,
+    int M, int D,
+    float eps,
+    hipStream_t stream)
+{
+    if (M == 1) {
+        launch_rmsnorm_hadamard_q8(x, weight, signs, norm_out, q8_out, D, eps, stream);
+        return;
+    }
+    k_rmsnorm_hadamard_q8_batch<<<M, 512, 0, stream>>>(x, weight, signs, norm_out, q8_out, M, D, eps);
+}
+
+void launch_hadamard_q8_batch(
+    const float* x,
+    const float* signs,
+    Q8ActBlock* q8_out,
+    int M, int K,
+    hipStream_t stream)
+{
+    if (M == 1) {
+        launch_hadamard_q8(x, signs, q8_out, K, stream);
+        return;
+    }
+    dim3 grid(K / 1024, M);
+    k_hadamard_q8_1024_batch<<<grid, 512, 0, stream>>>(x, signs, q8_out, M, K);
+}
+
+void launch_hadamard_gdn_grouped_q8_batch(
+    const float* x,
+    const float* signs,
+    Q8ActBlock* q8_out,
+    int M, int hd, int nk, int rep,
+    hipStream_t stream)
+{
+    if (M == 1) {
+        launch_hadamard_gdn_grouped_q8(x, signs, q8_out, hd, nk, rep, stream);
+        return;
+    }
+    const int K = hd * nk * rep;
+    dim3 grid(K / 1024, M);
+    k_hadamard_gdn_grouped_q8_1024_batch<<<grid, 512, 0, stream>>>(x, signs, q8_out, M, hd, nk, rep);
+}
+
+void launch_mtp_concat_norm_q8(
+    const float* e,
+    const float* h,
+    const float* enorm_w,
+    const float* hnorm_w,
+    Q8ActBlock* q8_out,
+    int M, int D,
+    float eps,
+    hipStream_t stream)
+{
+    const int stride = (2 * D) / 32;
+    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(e, enorm_w, q8_out, M, D, stride, 0, eps);
+    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(h, hnorm_w, q8_out, M, D, stride, D / 32, eps);
+}
+
+void launch_rmsnorm_q8_batch(
+    const float* x,
+    const float* weight,
+    Q8ActBlock* q8_out,
+    int M, int D,
+    float eps,
+    hipStream_t stream)
+{
+    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(x, weight, q8_out, M, D, D / 32, 0, eps);
 }
 
 } // namespace bonsai

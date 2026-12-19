@@ -19,6 +19,17 @@ struct block_ptq1_0 {
 static_assert(sizeof(block_ptq1_0) == 28, "block_ptq1_0 must be 28 bytes");
 
 // ============================================================================
+// Q4_0 Block Layout (GGML_TYPE_Q4_0 = 2, 18 bytes per 32 weights, used by blk.64 MTP)
+// ============================================================================
+static constexpr int QK_Q4_0 = 32;
+
+struct block_q4_0 {
+    uint16_t d;      // IEEE 754 binary16 scale
+    uint8_t  qs[16]; // 32 x 4-bit nibbles (low nibbles = 0..15, high nibbles = 16..31)
+};
+static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
+
+// ============================================================================
 // Q8ActBlock: Per-32-element quantized activation for sdot4 PTQ1_0 GEMV (M=1)
 //   4 Q8ActBlocks cover 1 block_ptq1_0 (128 weights).
 //   sum((trit - 1) * q) = sdot4(trit, q) - isum  (exact in int32!)
@@ -107,6 +118,53 @@ void launch_quantize_q8_act(
     const float* X,
     Q8ActBlock* out_q8,
     int K,
+    hipStream_t stream = 0);
+
+// Batch quantize FP32 X[M, K] -> Q8ActBlock[M, K/32]
+void launch_quantize_q8_act_batch(
+    const float* X,
+    Q8ActBlock* out_q8,
+    int M, int K,
+    hipStream_t stream = 0);
+
+// Multi-token (M = 1..4) sdot4 PTQ1_0 GEMV: reads W ONCE for all M tokens!
+//   X_q8: [M, K/32] Q8ActBlock
+//   Y: [M, N] float
+//   residual_add: optional [M, N] float
+void launch_ptq1_gemv_sdot4_multi(
+    const block_ptq1_0* W,
+    const Q8ActBlock* X_q8,
+    float* Y,
+    int M, int N, int K,
+    const float* residual_add = nullptr,
+    hipStream_t stream = 0);
+
+// Multi-token (M = 1..4) fused ffn_gate + ffn_up + SwiGLU sdot4 GEMV
+void launch_ptq1_gemv_gate_up_swiglu_sdot4_multi(
+    const block_ptq1_0* W_gate,
+    const block_ptq1_0* W_up,
+    const Q8ActBlock* X_q8,
+    float* Y,
+    int M, int N, int K,
+    hipStream_t stream = 0);
+
+// Q4_0 sdot4 GEMV (M = 1..4) for blk.64 MTP draft layer:
+//   W: [N, K/32] block_q4_0, X_q8: [M, K/32] Q8ActBlock, Y: [M, N] float
+void launch_q4_0_gemv_sdot4(
+    const block_q4_0* W,
+    const Q8ActBlock* X_q8,
+    float* Y,
+    int M, int N, int K,
+    const float* residual_add = nullptr,
+    hipStream_t stream = 0);
+
+// Q4_0 fused gate + up + SwiGLU sdot4 GEMV (M = 1..4) for blk.64 MTP FFN
+void launch_q4_0_gemv_gate_up_swiglu_sdot4(
+    const block_q4_0* W_gate,
+    const block_q4_0* W_up,
+    const Q8ActBlock* X_q8,
+    float* Y,
+    int M, int N, int K,
     hipStream_t stream = 0);
 
 // PTQ1_0 embedding row lookup (token_embd.weight):
@@ -322,6 +380,51 @@ void launch_hadamard_gdn_grouped_q8(
     const float* signs,
     Q8ActBlock* q8_out,
     int hd, int nk, int rep,
+    hipStream_t stream = 0);
+
+// Batch (M >= 1) versions of fused Norm/Hadamard -> Q8ActBlock[M, D/32] for MTP verify
+void launch_rmsnorm_hadamard_q8_batch(
+    const float* x,
+    const float* weight,
+    const float* signs,
+    float* norm_out,
+    Q8ActBlock* q8_out,
+    int M, int D,
+    float eps = 1e-6f,
+    hipStream_t stream = 0);
+
+void launch_hadamard_q8_batch(
+    const float* x,
+    const float* signs,
+    Q8ActBlock* q8_out,
+    int M, int K,
+    hipStream_t stream = 0);
+
+void launch_hadamard_gdn_grouped_q8_batch(
+    const float* x,
+    const float* signs,
+    Q8ActBlock* q8_out,
+    int M, int hd, int nk, int rep,
+    hipStream_t stream = 0);
+
+// MTP blk.64 input fusion: RMSNorm(e, enorm) + RMSNorm(h, hnorm) -> concat[M, 2*D] -> Q8ActBlock[M, 2*D/32]
+void launch_mtp_concat_norm_q8(
+    const float* e,
+    const float* h,
+    const float* enorm_w,
+    const float* hnorm_w,
+    Q8ActBlock* q8_out,
+    int M, int D,
+    float eps = 1e-6f,
+    hipStream_t stream = 0);
+
+// MTP blk.64 RMSNorm -> Q8ActBlock[M, D/32] (no Hadamard, for Q4_0 attn/FFN)
+void launch_rmsnorm_q8_batch(
+    const float* x,
+    const float* weight,
+    Q8ActBlock* q8_out,
+    int M, int D,
+    float eps = 1e-6f,
     hipStream_t stream = 0);
 
 // Static HIP Graph position helpers (device-resident pos counter)
