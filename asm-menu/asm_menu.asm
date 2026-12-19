@@ -48,17 +48,23 @@ default rel
 %define ID_LAYER_SURFACE  11
 %define ID_KEYBOARD       12
 
-; --- UI geometry & Nord Dark ARGB8888 palette ---
+; --- UI geometry & Fuzzel-inspired Nord Dark premultiplied ARGB8888 palette ---
 %define WIN_W             680
 %define MAX_VIS_ROWS      10
-%define HEADER_H          46
+%define PAD_X             32
+%define PAD_TOP           20
+%define PAD_BOT           20
+%define PROMPT_H          30
+%define INNER_PAD         12
+%define LIST_Y            (PAD_TOP + PROMPT_H + INNER_PAD)
 %define ROW_H             34
-%define PAD_Y             10
-%define MAX_WIN_H         (HEADER_H + PAD_Y + MAX_VIS_ROWS * ROW_H + PAD_Y)
+%define CARD_R            12
+%define SEL_R             6
 
-%define COL_BG            0xF22E3440
+; Wayland ARGB8888 is premultiplied alpha!
+; BG = #2E3440 @ 90% alpha (0xE6) -> premult R=0x29, G=0x2F, B=0x3A
+%define COL_BG            0xE6292F3A
 %define COL_BORDER        0xFF4C566A
-%define COL_HEADER        0xFF3B4252
 %define COL_SEL_BG        0xFF434C5E
 %define COL_ACCENT        0xFF88C0D0
 %define COL_TEXT          0xFFD8DEE9
@@ -250,7 +256,7 @@ _start:
 .rows_ok:
     mov     [vis_rows], eax
     imul    eax, ROW_H
-    add     eax, HEADER_H + PAD_Y + PAD_Y
+    add     eax, LIST_Y + PAD_BOT
     mov     [win_h], eax
 
     ; Initialize filtered list (all items)
@@ -1252,7 +1258,7 @@ handle_key:
     ret
 
 ; =============================================================================
-; AVX-512 ARGB8888 Software Renderer + wl_surface Present
+; AVX-512 ARGB8888 Fuzzel-Style Renderer (Rounded AA Card + 8-bit AA Font)
 ; =============================================================================
 ; fill_rect(edi=x, esi=y, edx=w, ecx=h, r8d=argb)
 fill_rect:
@@ -1292,19 +1298,204 @@ fill_rect:
     pop     rbx
     ret
 
-; draw_glyph(edi=x, esi=y, edx=glyph_idx, r8d=color)
-draw_glyph:
+; fill_rounded_rect(edi=x, esi=y, edx=w, ecx=h, r8d=fill_col, r9d=border_col_or_0, r10d=radius)
+; Smoothly clips corners to radius r10d; if r9d != 0 draws 1px border (and clears outside to 0 if x==0).
+fill_rounded_rect:
     push    rbx
+    push    rbp
     push    r12
     push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+    ; Stack locals: [rsp+0]=x0, [rsp+4]=y0, [rsp+8]=w, [rsp+12]=h, [rsp+16]=fill, [rsp+20]=border, [rsp+24]=R, [rsp+28]=R2, [rsp+32]=(R-1)^2
+    mov     [rsp + 0], edi
+    mov     [rsp + 4], esi
+    mov     [rsp + 8], edx
+    mov     [rsp + 12], ecx
+    mov     [rsp + 16], r8d
+    mov     [rsp + 20], r9d
+    mov     [rsp + 24], r10d
+    mov     eax, r10d
+    imul    eax, eax
+    mov     [rsp + 28], eax         ; R^2
+    mov     eax, r10d
+    dec     eax
+    imul    eax, eax
+    mov     [rsp + 32], eax         ; (R-1)^2
+
+    mov     r15, [fb_ptr]
+    xor     r12d, r12d              ; ly = 0..h-1
+.ry_lp:
+    cmp     r12d, [rsp + 12]
+    jge     .ry_done
+
+    ; Compute dy from rounded corner vertical band (0 if in middle)
+    xor     r13d, r13d              ; dy = 0
+    mov     eax, [rsp + 24]         ; R
+    cmp     r12d, eax
+    jl      .dy_top
+    mov     ebx, [rsp + 12]
+    sub     ebx, eax                ; h - R
+    cmp     r12d, ebx
+    jge     .dy_bot
+    jmp     .dy_ready
+.dy_top:
+    sub     eax, 1
+    sub     eax, r12d               ; (R - 1) - ly
+    mov     r13d, eax
+    jmp     .dy_ready
+.dy_bot:
+    mov     r13d, r12d
+    sub     r13d, ebx               ; ly - (h - R)
+.dy_ready:
+    mov     eax, [rsp + 4]
+    add     eax, r12d               ; py = y0 + ly
+    imul    eax, WIN_W
+    add     eax, [rsp + 0]
+    lea     rbp, [r15 + rax*4]      ; row ptr
+
+    ; Fast path: middle rows (dy == 0)
+    test    r13d, r13d
+    jnz     .rx_slow
+    mov     eax, [rsp + 16]         ; fill
+    vpbroadcastd zmm0, eax
+    mov     ecx, [rsp + 8]          ; w
+    mov     rdi, rbp
+.mid_avx:
+    cmp     ecx, 16
+    jl      .mid_tail
+    vmovdqu32 [rdi], zmm0
+    add     rdi, 64
+    sub     ecx, 16
+    jmp     .mid_avx
+.mid_tail:
+    test    ecx, ecx
+    jz      .mid_border
+    mov     dword [rdi], eax
+    add     rdi, 4
+    dec     ecx
+    jmp     .mid_tail
+.mid_border:
+    mov     eax, [rsp + 20]         ; border
+    test    eax, eax
+    jz      .ry_next
+    mov     dword [rbp], eax
+    mov     ecx, [rsp + 8]
+    dec     ecx
+    mov     dword [rbp + rcx*4], eax
+    jmp     .ry_next
+
+.rx_slow:
+    mov     r14d, r13d
+    imul    r14d, r14d              ; dy^2
+    xor     ecx, ecx                ; lx = 0..w-1
+.rx_lp:
+    cmp     ecx, [rsp + 8]
+    jge     .ry_next
+
+    ; Compute dx from corner horizontal band
+    xor     edx, edx
+    mov     eax, [rsp + 24]         ; R
+    cmp     ecx, eax
+    jl      .dx_left
+    mov     ebx, [rsp + 8]
+    sub     ebx, eax                ; w - R
+    cmp     ecx, ebx
+    jge     .dx_right
+    jmp     .dx_ready
+.dx_left:
+    dec     eax
+    sub     eax, ecx
+    mov     edx, eax
+    jmp     .dx_ready
+.dx_right:
+    mov     edx, ecx
+    sub     edx, ebx
+.dx_ready:
+    ; If dx == 0 (top/bottom straight edge)
+    test    edx, edx
+    jnz     .chk_corner
+    mov     eax, [rsp + 20]
+    test    eax, eax
+    jz      .put_fill
+    cmp     r12d, 0
+    je      .put_border
+    mov     ebx, [rsp + 12]
+    dec     ebx
+    cmp     r12d, ebx
+    je      .put_border
+    jmp     .put_fill
+
+.chk_corner:
+    imul    edx, edx
+    add     edx, r14d               ; dist2 = dx^2 + dy^2
+    cmp     edx, [rsp + 28]         ; > R^2 -> outside
+    jg      .put_out
+    mov     eax, [rsp + 20]
+    test    eax, eax
+    jz      .put_fill
+    cmp     edx, [rsp + 32]         ; >= (R-1)^2 -> 1px rounded border
+    jge     .put_border
+.put_fill:
+    mov     eax, [rsp + 16]
+    mov     dword [rbp + rcx*4], eax
+    jmp     .rx_next
+.put_border:
+    mov     eax, [rsp + 20]
+    mov     dword [rbp + rcx*4], eax
+    jmp     .rx_next
+.put_out:
+    cmp     dword [rsp + 0], 0      ; outer card clears outside corners to transparent 0
+    jne     .rx_next
+    mov     dword [rbp + rcx*4], 0
+.rx_next:
+    inc     ecx
+    jmp     .rx_lp
+
+.ry_next:
+    inc     r12d
+    jmp     .ry_lp
+
+.ry_done:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; draw_glyph_aa(edi=x, esi=y, edx=glyph_idx, r8d=fg_argb)
+; 8-bit alpha-blended 10x20 JetBrains Mono NL Medium glyph
+draw_glyph_aa:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
     cmp     edx, 160
     ja      .g_done
-    shl     edx, 4                  ; * 16 bytes
-    lea     r9, [font_8x16 + rdx]
+    imul    edx, GLYPH_BYTES        ; * 200 bytes
+    lea     r9, [font_aa + rdx]
     mov     r10, [fb_ptr]
-    xor     r11d, r11d              ; row = 0..15
+
+    ; Unpack fg R, G, B into r13d (R), r14d (G), r15d (B)
+    mov     r13d, r8d
+    shr     r13d, 16
+    and     r13d, 0xFF
+    mov     r14d, r8d
+    shr     r14d, 8
+    and     r14d, 0xFF
+    mov     r15d, r8d
+    and     r15d, 0xFF
+
+    xor     r11d, r11d              ; row = 0..GLYPH_H-1
 .gy_lp:
-    cmp     r11d, 16
+    cmp     r11d, GLYPH_H
     jge     .g_done
     mov     eax, esi
     add     eax, r11d
@@ -1312,25 +1503,88 @@ draw_glyph:
     jge     .g_done
     imul    eax, WIN_W
     add     eax, edi
-    lea     r12, [r10 + rax*4]
-    movzx   ebx, byte [r9 + r11]    ; 8-bit row mask (MSB = leftmost pixel)
-    xor     r13d, r13d              ; col = 0..7
+    lea     r12, [r10 + rax*4]      ; dst row ptr
+
+    xor     ebx, ebx                ; col = 0..GLYPH_W-1
 .gx_lp:
-    cmp     r13d, 8
+    cmp     ebx, GLYPH_W
     jge     .gy_next
-    test    bl, 0x80
-    jz      .gx_skip
-    mov     dword [r12 + r13*4], r8d
-.gx_skip:
-    shl     bl, 1
-    inc     r13d
+    movzx   ecx, byte [r9]          ; alpha = 0..255
+    inc     r9
+    test    ecx, ecx
+    jz      .gx_next
+    cmp     ecx, 255
+    jne     .gx_blend
+    mov     dword [r12 + rbx*4], r8d
+    jmp     .gx_next
+
+.gx_blend:
+    mov     eax, dword [r12 + rbx*4] ; bg ARGB
+    mov     ebp, 255
+    sub     ebp, ecx                ; inv_a = 255 - a
+
+    ; Keep max(bg_alpha, 0xE6) -> 0xFF for crisp glyph pixels
+    ; R = (fgR*a + bgR*inv_a + 128) >> 8
+    mov     edx, eax
+    shr     edx, 16
+    and     edx, 0xFF
+    imul    edx, ebp
+    push    rax
+    mov     eax, r13d
+    imul    eax, ecx
+    add     eax, edx
+    add     eax, 128
+    shr     eax, 8
+    shl     eax, 16
+    or      eax, 0xFF000000         ; opaque alpha on blended text
+    mov     edx, eax                ; acc = A|R
+    pop     rax
+
+    ; G
+    push    rdx
+    mov     edx, eax
+    shr     edx, 8
+    and     edx, 0xFF
+    imul    edx, ebp
+    push    rax
+    mov     eax, r14d
+    imul    eax, ecx
+    add     eax, edx
+    add     eax, 128
+    shr     eax, 8
+    shl     eax, 8
+    pop     rax
+    pop     rdx
+    or      edx, eax
+
+    ; B
+    and     eax, 0xFF
+    imul    eax, ebp
+    push    rdx
+    mov     edx, r15d
+    imul    edx, ecx
+    add     eax, edx
+    add     eax, 128
+    shr     eax, 8
+    pop     rdx
+    or      edx, eax
+
+    mov     dword [r12 + rbx*4], edx
+
+.gx_next:
+    inc     ebx
     jmp     .gx_lp
+
 .gy_next:
     inc     r11d
     jmp     .gy_lp
+
 .g_done:
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 
@@ -1350,7 +1604,7 @@ draw_utf8_text:
 .t_lp:
     test    r13d, r13d
     jle     .t_done
-    lea     eax, [r14d + 9]
+    lea     eax, [r14d + GLYPH_W]
     cmp     eax, ebx
     jg      .t_done
 
@@ -1360,17 +1614,14 @@ draw_utf8_text:
 
     cmp     al, 0x80
     jb      .ascii
-    ; 2-byte UTF-8 (Cyrillic U+0400..U+04FF: 0xD0/0xD1 + 0x80..0xBF)
     cmp     al, 0xD0
     je      .utf2
     cmp     al, 0xD1
     je      .utf2
-    ; Skip 2/3/4-byte non-Cyrillic UTF-8 cleanly
     cmp     al, 0xE0
     jb      .skip1
     cmp     al, 0xF0
     jb      .skip2
-    ; 4-byte (emoji)
     sub     r13d, 3
     add     r12, 3
     jmp     .t_lp
@@ -1389,12 +1640,10 @@ draw_utf8_text:
     movzx   ecx, byte [r12]
     inc     r12
     dec     r13d
-    ; codepoint = ((al & 0x1F) << 6) | (cl & 0x3F)
     and     eax, 0x1F
     shl     eax, 6
     and     ecx, 0x3F
     or      eax, ecx
-    ; Map Cyrillic codepoints to font_8x16 index
     cmp     eax, 0x0401             ; Ё
     je      .g_yo_up
     cmp     eax, 0x0451             ; ё
@@ -1425,9 +1674,9 @@ draw_utf8_text:
     mov     edi, r14d
     mov     esi, r15d
     mov     edx, eax
-    call    draw_glyph
+    call    draw_glyph_aa
     pop     r8
-    add     r14d, 9
+    add     r14d, GLYPH_W
     jmp     .t_lp
 
 .t_done:
@@ -1439,53 +1688,32 @@ draw_utf8_text:
     pop     rbx
     ret
 
-; Render full frame and commit to Wayland surface
+; Render full fuzzel-style frame and commit to Wayland surface
 render_and_present:
     push    rbx
     push    r12
     push    r13
     push    r14
 
-    ; 1. Fill full window with border color, then inset BG by 2px
+    ; 1. Rounded outer card (radius=12, 1px Nord border, transparent corners)
     xor     edi, edi
     xor     esi, esi
     mov     edx, WIN_W
     mov     ecx, [win_h]
-    mov     r8d, COL_BORDER
-    call    fill_rect
-
-    mov     edi, 2
-    mov     esi, 2
-    mov     edx, WIN_W - 4
-    mov     ecx, [win_h]
-    sub     ecx, 4
     mov     r8d, COL_BG
-    call    fill_rect
+    mov     r9d, COL_BORDER
+    mov     r10d, CARD_R
+    call    fill_rounded_rect
 
-    ; 2. Header bar + 1px divider
-    mov     edi, 2
-    mov     esi, 2
-    mov     edx, WIN_W - 4
-    mov     ecx, HEADER_H - 2
-    mov     r8d, COL_HEADER
-    call    fill_rect
-
-    mov     edi, 2
-    mov     esi, HEADER_H
-    mov     edx, WIN_W - 4
-    mov     ecx, 1
-    mov     r8d, COL_BORDER
-    call    fill_rect
-
-    ; 3. Draw prompt + query + cursor
+    ; 2. Clean fuzzel-style prompt line at top (no heavy header box)
     mov     rdi, [prompt_ptr]
     call    str_len
     mov     esi, eax
     mov     rdi, [prompt_ptr]
-    mov     edx, 16
-    mov     ecx, 15
+    mov     edx, PAD_X
+    mov     ecx, PAD_TOP + 4
     mov     r8d, COL_PROMPT
-    mov     r9d, WIN_W - 24
+    mov     r9d, WIN_W - PAD_X
     call    draw_utf8_text
     mov     r12d, eax               ; x after prompt
 
@@ -1494,35 +1722,35 @@ render_and_present:
     jz      .draw_cursor
     lea     rdi, [query_buf]
     mov     edx, r12d
-    mov     ecx, 15
+    mov     ecx, PAD_TOP + 4
     mov     r8d, COL_TEXT_SEL
-    mov     r9d, WIN_W - 24
+    mov     r9d, WIN_W - PAD_X - 4
     call    draw_utf8_text
     mov     r12d, eax
 
 .draw_cursor:
+    ; Sleek 2px vertical bar cursor (like fuzzel)
     mov     edi, r12d
-    mov     esi, 14
-    mov     edx, 8
-    mov     ecx, 18
+    mov     esi, PAD_TOP + 5
+    mov     edx, 2
+    mov     ecx, 19
     mov     r8d, COL_ACCENT
     call    fill_rect
 
-    ; 4. Draw visible menu rows
+    ; 3. Draw visible menu rows
     mov     r12d, [filt_cnt]
     test    r12d, r12d
     jnz     .have_rows
     lea     rdi, [str_empty_msg]
     mov     esi, 12
-    mov     edx, 20
-    mov     ecx, HEADER_H + PAD_Y + 9
+    mov     edx, PAD_X
+    mov     ecx, LIST_Y + 7
     mov     r8d, COL_DIM
-    mov     r9d, WIN_W - 20
+    mov     r9d, WIN_W - PAD_X
     call    draw_utf8_text
     jmp     .present
 
 .have_rows:
-    ; Scroll offset if sel_idx >= vis_rows
     xor     r13d, r13d              ; scroll_top = 0
     mov     eax, [sel_idx]
     mov     ebx, [vis_rows]
@@ -1537,32 +1765,27 @@ render_and_present:
 .row_lp:
     cmp     r14d, [vis_rows]
     jge     .present
-    lea     eax, [r13d + r14d]      ; filtered index
+    lea     eax, [r13d + r14d]
     cmp     eax, r12d
     jge     .present
 
     mov     ebx, r14d
     imul    ebx, ROW_H
-    add     ebx, HEADER_H + PAD_Y   ; row_y
+    add     ebx, LIST_Y             ; row_y
 
     cmp     eax, [sel_idx]
     jne     .row_normal
 
-    ; Selected row highlight + left accent bar
+    ; Fuzzel-style clean rounded selection highlight pill (r=6)
     push    rax
-    mov     edi, 10
+    mov     edi, PAD_X - 10
     mov     esi, ebx
-    mov     edx, WIN_W - 20
+    mov     edx, WIN_W - 2 * (PAD_X - 10)
     mov     ecx, ROW_H - 2
     mov     r8d, COL_SEL_BG
-    call    fill_rect
-
-    mov     edi, 10
-    mov     esi, ebx
-    mov     edx, 4
-    mov     ecx, ROW_H - 2
-    mov     r8d, COL_ACCENT
-    call    fill_rect
+    xor     r9d, r9d
+    mov     r10d, SEL_R
+    call    fill_rounded_rect
     pop     rax
 
     mov     r8d, COL_TEXT_SEL
@@ -1573,9 +1796,9 @@ render_and_present:
     mov     ecx, [filt_idx + rax*4]
     mov     rdi, [item_ptrs + rcx*8]
     mov     esi, [item_lens + rcx*4]
-    mov     edx, 24
-    lea     ecx, [ebx + 8]
-    mov     r9d, WIN_W - 20
+    mov     edx, PAD_X
+    lea     ecx, [ebx + 6]
+    mov     r9d, WIN_W - PAD_X
     call    draw_utf8_text
 
     inc     r14d

@@ -1,82 +1,17 @@
 #!/usr/bin/env python3
-"""Extract 8x16 ASCII + Russian Cyrillic bitmap glyphs from cyr-sun16.psfu.gz into NASM inc."""
-import gzip
-import struct
+"""Rasterize smooth 8-bit anti-aliased JetBrains Mono NL Medium (10x20) ASCII + Cyrillic into NASM inc."""
 import sys
+from PIL import Image, ImageDraw, ImageFont
 
-FONT_PATH = "/usr/share/kbd/consolefonts/cyr-sun16.psfu.gz"
+FONT_PATH = "/usr/share/fonts/TTF/JetBrainsMonoNL-Medium.ttf"
 OUT_PATH = sys.argv[1] if len(sys.argv) > 1 else "font_data.inc"
 
-with gzip.open(FONT_PATH, "rb") as f:
-    data = f.read()
+CELL_W = 10
+CELL_H = 20
+FONT_SIZE = 15
 
-# Parse PSF1 or PSF2
-glyphs = []
-unicode_map = {}
+font = ImageFont.truetype(FONT_PATH, FONT_SIZE)
 
-if data[:2] == b"\x36\x04":
-    # PSF1
-    mode, charsize = data[2], data[3]
-    num_glyphs = 512 if (mode & 1) else 256
-    has_uni = bool(mode & 2)
-    off = 4
-    for i in range(num_glyphs):
-        glyphs.append(data[off : off + charsize])
-        off += charsize
-    if has_uni:
-        for i in range(num_glyphs):
-            while off + 2 <= len(data):
-                val = struct.unpack_from("<H", data, off)[0]
-                off += 2
-                if val == 0xFFFF:
-                    break
-                if val == 0xFFFE:
-                    # skip sequence until 0xFFFF
-                    while off + 2 <= len(data):
-                        v2 = struct.unpack_from("<H", data, off)[0]
-                        off += 2
-                        if v2 == 0xFFFF:
-                            break
-                    break
-                unicode_map.setdefault(val, i)
-elif data[:4] == b"\x72\xb5\x4a\x86":
-    # PSF2
-    ver, hdr_size, flags, num_glyphs, bpg, height, width = struct.unpack_from("<7I", data, 4)
-    off = hdr_size
-    for i in range(num_glyphs):
-        glyphs.append(data[off : off + bpg])
-        off += bpg
-    if flags & 1:
-        for i in range(num_glyphs):
-            end = data.find(b"\xff", off)
-            if end == -1:
-                break
-            chunk = data[off:end]
-            off = end + 1
-            pos = 0
-            while pos < len(chunk):
-                if chunk[pos] == 0xFE:
-                    break
-                # decode UTF-8
-                b0 = chunk[pos]
-                if b0 < 0x80:
-                    cp, step = b0, 1
-                elif (b0 & 0xE0) == 0xC0:
-                    cp = ((b0 & 0x1F) << 6) | (chunk[pos + 1] & 0x3F)
-                    step = 2
-                elif (b0 & 0xF0) == 0xE0:
-                    cp = ((b0 & 0x0F) << 12) | ((chunk[pos + 1] & 0x3F) << 6) | (chunk[pos + 2] & 0x3F)
-                    step = 3
-                else:
-                    step = 4
-                    cp = 0
-                if cp:
-                    unicode_map.setdefault(cp, i)
-                pos += step
-else:
-    raise RuntimeError("Unknown PSF font format")
-
-# Build table:
 # 0..94   : ASCII 0x20..0x7E
 # 95..126 : Cyrillic U+0410..U+042F (А..Я)
 # 127..158: Cyrillic U+0430..U+044F (а..я)
@@ -89,20 +24,23 @@ codepoints = (
     + [0x0401, 0x0451]
 )
 
-missing = 0
 with open(OUT_PATH, "w") as out:
-    out.write("; Auto-generated 8x16 ASCII + Cyrillic bitmap font (161 glyphs x 16 bytes)\n")
-    out.write("font_8x16:\n")
+    out.write(f"; Auto-generated {CELL_W}x{CELL_H} 8-bit AA JetBrains Mono NL Medium ({len(codepoints)} glyphs)\n")
+    out.write(f"%define GLYPH_W {CELL_W}\n")
+    out.write(f"%define GLYPH_H {CELL_H}\n")
+    out.write(f"%define GLYPH_BYTES {CELL_W * CELL_H}\n")
+    out.write("font_aa:\n")
     for idx, cp in enumerate(codepoints):
-        gi = unicode_map.get(cp)
-        if gi is None:
-            missing += 1
-            g = bytes(16)
-        else:
-            g = glyphs[gi][:16]
-            if len(g) < 16:
-                g = g + bytes(16 - len(g))
-        hex_bytes = ",".join(f"0x{b:02x}" for b in g)
-        out.write(f"    db {hex_bytes} ; idx={idx} U+{cp:04X}\n")
+        ch = chr(cp)
+        img = Image.new("L", (CELL_W, CELL_H), 0)
+        draw = ImageDraw.Draw(img)
+        # Render with consistent baseline (ascent ~15px)
+        draw.text((0, 2), ch, fill=255, font=font)
+        px = list(img.getdata())
+        # Emit 20 rows of 10 bytes each
+        out.write(f"    ; idx={idx} U+{cp:04X}\n")
+        for r in range(CELL_H):
+            row_vals = px[r * CELL_W : (r + 1) * CELL_W]
+            out.write("    db " + ",".join(f"{v}" for v in row_vals) + "\n")
 
-print(f"Generated {OUT_PATH}: {len(codepoints)} glyphs ({len(codepoints)*16} bytes), missing={missing}")
+print(f"Generated {OUT_PATH}: {len(codepoints)} AA glyphs ({len(codepoints)*CELL_W*CELL_H} bytes)")
