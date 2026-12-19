@@ -167,6 +167,7 @@ pollfd_tmp:       resb 8
 section .text
 global asm_menu_main
 extern draw_png_thumb
+extern draw_png_preview
 
 ; =============================================================================
 ; Entry point: int asm_menu_main(int argc, char** argv, char** envp)
@@ -254,16 +255,31 @@ asm_menu_main:
     cmp     dword [item_cnt], 0
     je      .exit_cancel
 
-    ; Compute window height based on item count
+    ; Compute window height based on item count (at least 6 rows tall if any PNG exists so preview is large!)
     mov     eax, [item_cnt]
     cmp     eax, MAX_VIS_ROWS
     jle     .rows_ok
     mov     eax, MAX_VIS_ROWS
 .rows_ok:
     mov     [vis_rows], eax
-    imul    eax, ROW_H
-    add     eax, LIST_Y + PAD_BOT
-    mov     [win_h], eax
+    mov     edx, eax
+    cmp     edx, 6
+    jge     .h_calc
+    ; Check if any item has an icon
+    xor     ecx, ecx
+.chk_any_icon:
+    cmp     ecx, [item_cnt]
+    jge     .h_calc
+    cmp     qword [icon_ptrs + rcx*8], 0
+    jne     .min_rows_6
+    inc     ecx
+    jmp     .chk_any_icon
+.min_rows_6:
+    mov     edx, 6
+.h_calc:
+    imul    edx, ROW_H
+    add     edx, LIST_Y + PAD_BOT
+    mov     [win_h], edx
 
     ; Initialize filtered list (all items)
     call    refilter_items
@@ -1812,6 +1828,7 @@ render_and_present:
     push    r12
     push    r13
     push    r14
+    push    r15
 
     ; 1. Rounded outer card (radius=12, 1px Nord border, transparent corners)
     xor     edi, edi
@@ -1879,6 +1896,54 @@ render_and_present:
     mov     r13d, eax
 .scroll_ok:
 
+    ; Check if currently selected item has a PNG icon -> enable large right-side preview pane!
+    xor     r15d, r15d              ; r15d = list_max_x (WIN_W - PAD_X normally, or 660 when preview active)
+    mov     r15d, WIN_W - PAD_X
+    mov     eax, [sel_idx]
+    cmp     eax, r12d
+    jge     .no_prev_pane
+    mov     ecx, [filt_idx + rax*4]
+    mov     r10, [icon_ptrs + rcx*8]
+    test    r10, r10
+    jz      .no_prev_pane
+
+    ; Draw large preview card on the right half: x=680, y=LIST_Y, w=552, h=(win_h - LIST_Y - PAD_BOT)
+    mov     r15d, 650               ; clamp list column width so text never overlaps preview
+    push    rcx
+    push    r10
+    mov     edi, 680
+    mov     esi, LIST_Y
+    mov     edx, 552
+    mov     ecx, [win_h]
+    sub     ecx, LIST_Y + PAD_BOT
+    mov     r8d, 0xFF232832         ; slightly darker inner card for screenshot contrast
+    mov     r9d, COL_BORDER
+    mov     r10d, 14
+    call    fill_rounded_rect
+    pop     r10
+    pop     rcx
+
+    ; Call draw_png_preview(fb, WIN_W, win_h, dst_x=692, dst_y=LIST_Y+12, box_w=528, box_h=h-24, path, item_idx)
+    push    r12
+    push    r13
+    mov     eax, [win_h]
+    sub     eax, LIST_Y + PAD_BOT + 24
+    sub     rsp, 32
+    mov     [rsp + 0], rax          ; arg7: box_h
+    mov     [rsp + 8], r10          ; arg8: path
+    mov     [rsp + 16], rcx         ; arg9: item_idx
+    mov     rdi, [fb_ptr]
+    mov     esi, WIN_W
+    mov     edx, [win_h]
+    mov     ecx, 692
+    mov     r8d, LIST_Y + 12
+    mov     r9d, 528
+    call    draw_png_preview
+    add     rsp, 32
+    pop     r13
+    pop     r12
+
+.no_prev_pane:
     xor     r14d, r14d              ; row_i = 0..vis_rows-1
 .row_lp:
     cmp     r14d, [vis_rows]
@@ -1894,11 +1959,12 @@ render_and_present:
     cmp     eax, [sel_idx]
     jne     .row_normal
 
-    ; Fuzzel-style clean rounded selection highlight pill (r=12 @ 2x)
+    ; Fuzzel-style clean rounded selection highlight pill (r=12 @ 2x), width respects preview pane
     push    rax
     mov     edi, PAD_X - 18
     mov     esi, ebx
-    mov     edx, WIN_W - 2 * (PAD_X - 18)
+    mov     edx, r15d
+    sub     edx, PAD_X - 28
     mov     ecx, ROW_H - 4
     mov     r8d, COL_SEL_BG
     xor     r9d, r9d
@@ -1922,9 +1988,7 @@ render_and_present:
     push    rcx
     push    r8
     push    r10
-    ; SysV ABI: rdi=fb, esi=WIN_W, edx=win_h, ecx=dst_x, r8d=dst_y, r9d=box_sz, stack: path, item_idx
-    ; Align stack to 16 bytes before call
-    sub     rsp, 24
+    sub     rsp, 32
     mov     [rsp + 0], r10          ; arg7: path
     mov     [rsp + 8], rcx          ; arg8: item_idx
     mov     rdi, [fb_ptr]
@@ -1934,7 +1998,7 @@ render_and_present:
     lea     r8d, [ebx + 4]
     mov     r9d, 44
     call    draw_png_thumb
-    add     rsp, 24
+    add     rsp, 32
     pop     r10
     pop     r8
     pop     rcx
@@ -1945,7 +2009,7 @@ render_and_present:
     mov     rdi, [item_ptrs + rcx*8]
     mov     esi, [item_lens + rcx*4]
     lea     ecx, [ebx + 10]
-    mov     r9d, WIN_W - PAD_X
+    mov     r9d, r15d
     call    draw_utf8_text
 
     inc     r14d
@@ -1976,6 +2040,7 @@ render_and_present:
     mov     edx, 52
     call    wl_send
 
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
