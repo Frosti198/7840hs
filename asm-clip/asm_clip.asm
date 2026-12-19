@@ -148,7 +148,7 @@ str_sock_name:   db "/asm-clip.sock", 0
 str_ext_txt:     db ".txt", 0
 str_ext_png:     db ".png", 0
 
-str_fuzzel_def:  db "/usr/bin/fuzzel", 0
+str_fuzzel_def:  db "/home/erolox/.local/bin/asm-menu", 0
 str_arg_dmenu:   db "--dmenu", 0
 str_arg_index:   db "--index", 0
 str_arg_minl:    db "--minimal-lines", 0

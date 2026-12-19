@@ -91,6 +91,7 @@ str_err_wl:       db "asm-menu: cannot connect to Wayland display", 10
 str_err_wl_len    equ $ - str_err_wl
 str_err_proto:    db "asm-menu: compositor lacks wl_shm/zwlr_layer_shell_v1/wl_seat", 10
 str_err_proto_len equ $ - str_err_proto
+str_arg_index:    db "--index", 0
 str_empty_msg:    db "(no matches)", 0
 newline_ch:       db 10
 
@@ -122,6 +123,8 @@ query_buf:        resb QUERY_CAP + 4
 query_len:        resd 1
 
 prompt_ptr:       resq 1
+index_mode:       resd 1
+num_tmp:          resb 16
 env_wld:          resq 1
 env_xrd:          resq 1
 
@@ -169,7 +172,7 @@ _start:
     lea     rax, [str_def_prompt]
     mov     [prompt_ptr], rax
 
-    ; Parse argv for -p <prompt>
+    ; Parse argv for -p <prompt>, --index (and ignore --dmenu, --minimal-lines, -w/-l <arg>)
     mov     rcx, 1
 .arg_loop:
     cmp     rcx, r12
@@ -178,14 +181,34 @@ _start:
     cmp     byte [rdi], '-'
     jne     .arg_next
     cmp     byte [rdi + 1], 'p'
-    jne     .arg_next
+    jne     .chk_wl_arg
     cmp     byte [rdi + 2], 0
-    jne     .arg_next
+    jne     .chk_wl_arg
     inc     rcx
     cmp     rcx, r12
     jge     .args_done
     mov     rax, [r13 + rcx*8]
     mov     [prompt_ptr], rax
+    jmp     .arg_next
+.chk_wl_arg:
+    ; skip -w <N> or -l <N>
+    cmp     byte [rdi + 1], 'w'
+    je      .chk_wl_zero
+    cmp     byte [rdi + 1], 'l'
+    jne     .chk_idx_arg
+.chk_wl_zero:
+    cmp     byte [rdi + 2], 0
+    jne     .chk_idx_arg
+    inc     rcx
+    jmp     .arg_next
+.chk_idx_arg:
+    push    rcx
+    lea     rsi, [str_arg_index]
+    call    str_eq
+    pop     rcx
+    test    eax, eax
+    jz      .arg_next
+    mov     dword [index_mode], 1
 .arg_next:
     inc     rcx
     jmp     .arg_loop
@@ -309,16 +332,47 @@ _start:
     jmp     .main_loop
 
 .do_accept:
-    ; Output selected item + '\n' to stdout
+    ; Output selected item (or 0-based decimal index if --index) + '\n' to stdout
     cmp     dword [filt_cnt], 0
     je      .exit_cancel
     mov     eax, [sel_idx]
     mov     ebx, [filt_idx + rax*4]
+    cmp     dword [index_mode], 0
+    jne     .emit_index
+
     mov     rsi, [item_ptrs + rbx*8]
     mov     edx, [item_lens + rbx*4]
     mov     eax, SYS_write
     mov     edi, 1
     syscall
+    jmp     .emit_nl
+
+.emit_index:
+    ; Format ebx (0..255+) as decimal ASCII into num_tmp
+    mov     eax, ebx
+    lea     rdi, [num_tmp + 15]
+    mov     byte [rdi], 10          ; trailing '\n'
+    mov     ecx, 1                  ; len = 1
+    mov     r8d, 10
+.itoa_lp:
+    xor     edx, edx
+    div     r8d
+    add     dl, '0'
+    dec     rdi
+    mov     [rdi], dl
+    inc     ecx
+    test    eax, eax
+    jnz     .itoa_lp
+    mov     eax, SYS_write
+    mov     rsi, rdi
+    mov     edx, ecx
+    mov     edi, 1
+    syscall
+    mov     eax, SYS_exit
+    xor     edi, edi
+    syscall
+
+.emit_nl:
     mov     eax, SYS_write
     mov     edi, 1
     lea     rsi, [newline_ch]
@@ -449,8 +503,18 @@ read_stdin_items:
     test    rax, rax
     jz      .skip_empty
 .store_item:
+    ; Truncate display length at first NUL byte (e.g., fuzzel \0icon\x1f... metadata)
+    xor     r8d, r8d
+.nul_scan:
+    cmp     r8d, eax
+    jge     .nul_done
+    cmp     byte [rdi + r8], 0
+    je      .nul_done
+    inc     r8d
+    jmp     .nul_scan
+.nul_done:
     mov     [item_ptrs + rcx*8], rdi
-    mov     [item_lens + rcx*4], eax
+    mov     [item_lens + rcx*4], r8d
     inc     ecx
 .skip_empty:
     cmp     rsi, r13
