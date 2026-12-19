@@ -901,9 +901,32 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             }
 
             const auto t_pf0 = Clock::now();
-            if (!engine.forward(prompt_ids.data() + reuse_n, new_prompt_n, &err)) {
+            bool pf_ok = true;
+            bool pf_aborted = false;
+            constexpr int32_t kKeepaliveChunk = 256;
+            int32_t pf_done = 0;
+            while (pf_done < new_prompt_n) {
+                int32_t step = std::min(kKeepaliveChunk, new_prompt_n - pf_done);
+                if (!engine.forward(prompt_ids.data() + reuse_n + pf_done, step, &err)) {
+                    pf_ok = false;
+                    break;
+                }
+                pf_done += step;
+                if (stream && pf_done < new_prompt_n) {
+                    if (!send_str(cfd, ": ping\n\n")) {
+                        pf_aborted = true;
+                        break;
+                    }
+                }
+            }
+            if (!pf_ok || pf_aborted) {
                 cached_tokens.clear();
-                if (!stream) {
+                engine.reset_state();
+                if (pf_aborted) {
+                    std::fprintf(stderr, "[req #%llu] ABORTED during prefill at %d/%d tokens\n",
+                                 static_cast<unsigned long long>(req_counter), pf_done, new_prompt_n);
+                    std::fflush(stderr);
+                } else if (!stream) {
                     send_http_response(cfd, 500, "Internal Server Error", "application/json",
                                        "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
                 }
