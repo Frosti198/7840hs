@@ -52,6 +52,19 @@ public:
     // Reset KV cache, GDN recurrent states, conv1d states, and device pos counter.
     void reset_state();
 
+    struct StateSnapshot {
+        int32_t               pos = 0;
+        std::vector<int32_t>  tokens;
+        std::vector<uint16_t> k_cache;
+        std::vector<uint16_t> v_cache;
+        std::vector<float>    ssm_state;
+        std::vector<float>    conv_state;
+    };
+
+    // Save/restore active KV [0..pos) + GDN/conv state to host RAM (~10 ms)
+    bool save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& tokens);
+    bool restore_snapshot(const StateSnapshot& snap);
+
     // Run forward pass for a batch of tokens starting at current position `pos_`.
     // M == 1 uses fused sdot4 + static hipGraphExec_t decode path.
     // M > 1 uses fused INT8 WMMA prefill path (chunked by prefill_chunk_).

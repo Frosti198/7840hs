@@ -747,6 +747,8 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
     uint64_t req_counter = 0;
     uint64_t tc_counter  = 0;
     std::vector<int32_t> cached_tokens;
+    Engine::StateSnapshot sys_snap;
+    Engine::StateSnapshot last_long_snap;
 
     while (!g_stop_server.load(std::memory_order_relaxed)) {
         int cfd = ::accept(sfd, nullptr, nullptr);
@@ -870,13 +872,43 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             const std::string cid = "chatcmpl-" + std::to_string(++req_counter);
             const long long created = static_cast<long long>(std::time(nullptr));
 
-            // Strict forward-only prefix reuse (safe for both Full Attention KV and Gated DeltaNet state!)
+            // Find end of first system message (<|im_end|>) for cross-session system-prompt snapshot
+            size_t sys_prefix_n = 0;
+            if (prompt_ids.size() >= 1024) {
+                for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                    if (prompt_ids[i] == tok.eos_id()) {
+                        sys_prefix_n = i + 1;
+                        break;
+                    }
+                }
+                if (sys_prefix_n < 1024 || sys_prefix_n >= prompt_ids.size()) sys_prefix_n = 0;
+            }
+
+            // Pick the longest strict-prefix match among: live GPU cache, last_long_snap, sys_snap
+            auto is_strict_prefix = [&](const std::vector<int32_t>& pref) -> bool {
+                return !pref.empty() &&
+                       prompt_ids.size() > pref.size() &&
+                       std::memcmp(prompt_ids.data(), pref.data(), pref.size() * sizeof(int32_t)) == 0;
+            };
+
             size_t reuse_n = 0;
-            if (!cached_tokens.empty() &&
-                prompt_ids.size() > cached_tokens.size() &&
-                engine.pos() == static_cast<int32_t>(cached_tokens.size()) &&
-                std::memcmp(prompt_ids.data(), cached_tokens.data(), cached_tokens.size() * sizeof(int32_t)) == 0) {
-                reuse_n = cached_tokens.size();
+            const bool live_ok = is_strict_prefix(cached_tokens) &&
+                                 engine.pos() == static_cast<int32_t>(cached_tokens.size());
+            const bool long_ok = is_strict_prefix(last_long_snap.tokens);
+            const bool sys_ok  = is_strict_prefix(sys_snap.tokens);
+
+            size_t best_live = live_ok ? cached_tokens.size() : 0;
+            size_t best_long = long_ok ? last_long_snap.tokens.size() : 0;
+            size_t best_sys  = sys_ok  ? sys_snap.tokens.size() : 0;
+
+            if (best_live >= best_long && best_live >= best_sys && best_live > 0) {
+                reuse_n = best_live;
+            } else if (best_long >= best_sys && best_long > 0 && engine.restore_snapshot(last_long_snap)) {
+                reuse_n = best_long;
+                cached_tokens = last_long_snap.tokens;
+            } else if (best_sys > 0 && engine.restore_snapshot(sys_snap)) {
+                reuse_n = best_sys;
+                cached_tokens = sys_snap.tokens;
             } else {
                 engine.reset_state();
                 cached_tokens.clear();
@@ -905,13 +937,28 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             bool pf_aborted = false;
             constexpr int32_t kKeepaliveChunk = 256;
             int32_t pf_done = 0;
+            const bool want_sys_snap = (sys_prefix_n >= 1024 && reuse_n < sys_prefix_n);
+            bool saved_sys_snap = false;
             while (pf_done < new_prompt_n) {
                 int32_t step = std::min(kKeepaliveChunk, new_prompt_n - pf_done);
+                if (want_sys_snap && !saved_sys_snap) {
+                    int32_t rem_to_sys = static_cast<int32_t>(sys_prefix_n - (reuse_n + pf_done));
+                    if (rem_to_sys > 0 && rem_to_sys < step) step = rem_to_sys;
+                }
                 if (!engine.forward(prompt_ids.data() + reuse_n + pf_done, step, &err)) {
                     pf_ok = false;
                     break;
                 }
                 pf_done += step;
+                if (want_sys_snap && !saved_sys_snap && reuse_n + static_cast<size_t>(pf_done) == sys_prefix_n) {
+                    std::vector<int32_t> sp_toks(prompt_ids.begin(), prompt_ids.begin() + sys_prefix_n);
+                    if (engine.save_snapshot(sys_snap, sp_toks)) {
+                        std::fprintf(stderr, "[req #%llu] saved sys_snap (%zu tokens)\n",
+                                     static_cast<unsigned long long>(req_counter), sys_prefix_n);
+                        std::fflush(stderr);
+                    }
+                    saved_sys_snap = true;
+                }
                 if (stream && pf_done < new_prompt_n) {
                     if (!send_str(cfd, ": ping\n\n")) {
                         pf_aborted = true;
@@ -979,11 +1026,13 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
                             while (!tag_buf.empty() && (tag_buf[0] == '\n' || tag_buf[0] == '\r')) tag_buf.erase(0, 1);
                             continue;
                         }
-                        // Hold back up to 7 chars in case "</think>" is split across tokens
+                        // Hold back up to 7 chars in case "</think>" is split across tokens, aligned to UTF-8
                         if (tag_buf.size() > 7) {
-                            size_t safe = tag_buf.size() - 7;
-                            emit_sse_delta("reasoning_content", std::string_view(tag_buf).substr(0, safe));
-                            tag_buf.erase(0, safe);
+                            size_t safe = complete_utf8_prefix_len(tag_buf.substr(0, tag_buf.size() - 7));
+                            if (safe > 0) {
+                                emit_sse_delta("reasoning_content", std::string_view(tag_buf).substr(0, safe));
+                                tag_buf.erase(0, safe);
+                            }
                         }
                         break;
                     }
@@ -1018,9 +1067,11 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
                         continue;
                     }
                     if (tag_buf.size() > 10) {
-                        size_t safe = tag_buf.size() - 10;
-                        emit_sse_delta("content", std::string_view(tag_buf).substr(0, safe));
-                        tag_buf.erase(0, safe);
+                        size_t safe = complete_utf8_prefix_len(tag_buf.substr(0, tag_buf.size() - 10));
+                        if (safe > 0) {
+                            emit_sse_delta("content", std::string_view(tag_buf).substr(0, safe));
+                            tag_buf.erase(0, safe);
+                        }
                     }
                     break;
                 }
@@ -1066,6 +1117,10 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             const auto t_dec1 = Clock::now();
             const double dec_sec = elapsed_sec(t_dec0, t_dec1);
             const double dec_tps = (n_dec > 0 && dec_sec > 0.0) ? static_cast<double>(n_dec) / dec_sec : 0.0;
+
+            if (cached_tokens.size() >= 1024 && engine.pos() == static_cast<int32_t>(cached_tokens.size())) {
+                (void)engine.save_snapshot(last_long_snap, cached_tokens);
+            }
 
             std::fprintf(stderr, "[req #%llu] pp=%d (reused=%zu, %.1f t/s) | tg=%d (%.1f t/s) | tools=%zu\n",
                          static_cast<unsigned long long>(req_counter), new_prompt_n, reuse_n, pf_tps,

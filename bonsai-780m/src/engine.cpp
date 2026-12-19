@@ -410,6 +410,71 @@ void Engine::reset_state() {
     if (d_pos_)        launch_set_pos(d_pos_, 0, stream_);
 }
 
+bool Engine::save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& tokens) {
+    if (pos_ <= 0 || pos_ > max_ctx_) return false;
+    (void)hipStreamSynchronize(stream_);
+
+    const size_t kv_stride_elems = static_cast<size_t>(meta_.n_head_kv) * meta_.head_dim;
+    const size_t layer_active    = static_cast<size_t>(pos_) * kv_stride_elems;
+    const size_t layer_cap       = static_cast<size_t>(max_ctx_) * kv_stride_elems;
+    const size_t total_kv_elems  = static_cast<size_t>(n_fa_layers_) * layer_active;
+
+    const size_t ssm_elems  = static_cast<size_t>(n_gdn_layers_) * meta_.ssm_dt_rank * meta_.ssm_state_size * meta_.ssm_state_size;
+    const size_t conv_elems = static_cast<size_t>(n_gdn_layers_) * (meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
+
+    snap.pos    = pos_;
+    snap.tokens = tokens;
+    snap.k_cache.resize(total_kv_elems);
+    snap.v_cache.resize(total_kv_elems);
+    snap.ssm_state.resize(ssm_elems);
+    snap.conv_state.resize(conv_elems);
+
+    for (int32_t l = 0; l < n_fa_layers_; ++l) {
+        if (hipMemcpy(snap.k_cache.data() + static_cast<size_t>(l) * layer_active,
+                      d_k_cache_ + static_cast<size_t>(l) * layer_cap,
+                      layer_active * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
+        if (hipMemcpy(snap.v_cache.data() + static_cast<size_t>(l) * layer_active,
+                      d_v_cache_ + static_cast<size_t>(l) * layer_cap,
+                      layer_active * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    }
+    if (hipMemcpy(snap.ssm_state.data(),  d_ssm_state_,  ssm_elems  * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    if (hipMemcpy(snap.conv_state.data(), d_conv_state_, conv_elems * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
+    return true;
+}
+
+bool Engine::restore_snapshot(const StateSnapshot& snap) {
+    if (snap.pos <= 0 || snap.pos > max_ctx_) return false;
+    (void)hipStreamSynchronize(stream_);
+
+    const size_t kv_stride_elems = static_cast<size_t>(meta_.n_head_kv) * meta_.head_dim;
+    const size_t layer_active    = static_cast<size_t>(snap.pos) * kv_stride_elems;
+    const size_t layer_cap       = static_cast<size_t>(max_ctx_) * kv_stride_elems;
+
+    const size_t ssm_elems  = static_cast<size_t>(n_gdn_layers_) * meta_.ssm_dt_rank * meta_.ssm_state_size * meta_.ssm_state_size;
+    const size_t conv_elems = static_cast<size_t>(n_gdn_layers_) * (meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
+
+    if (snap.k_cache.size() != static_cast<size_t>(n_fa_layers_) * layer_active ||
+        snap.ssm_state.size() != ssm_elems || snap.conv_state.size() != conv_elems) {
+        return false;
+    }
+
+    for (int32_t l = 0; l < n_fa_layers_; ++l) {
+        if (hipMemcpy(d_k_cache_ + static_cast<size_t>(l) * layer_cap,
+                      snap.k_cache.data() + static_cast<size_t>(l) * layer_active,
+                      layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
+        if (hipMemcpy(d_v_cache_ + static_cast<size_t>(l) * layer_cap,
+                      snap.v_cache.data() + static_cast<size_t>(l) * layer_active,
+                      layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
+    }
+    if (hipMemcpy(d_ssm_state_,  snap.ssm_state.data(),  ssm_elems  * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+    if (hipMemcpy(d_conv_state_, snap.conv_state.data(), conv_elems * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
+
+    pos_ = snap.pos;
+    if (d_pos_) launch_set_pos(d_pos_, pos_, stream_);
+    (void)hipStreamSynchronize(stream_);
+    return true;
+}
+
 bool Engine::forward(const int32_t* token_ids, int32_t n_tokens, std::string* err) {
     if (n_tokens <= 0) return true;
     if (pos_ + n_tokens > max_ctx_) {
