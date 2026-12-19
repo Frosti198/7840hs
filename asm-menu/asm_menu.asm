@@ -119,6 +119,7 @@ stdin_len:        resq 1
 
 item_ptrs:        resq MAX_ITEMS
 item_lens:        resd MAX_ITEMS
+icon_ptrs:        resq MAX_ITEMS
 item_cnt:         resd 1
 
 filt_idx:         resd MAX_ITEMS
@@ -164,16 +165,22 @@ msghdr_tmp:       resb 56
 pollfd_tmp:       resb 8
 
 section .text
-global _start
+global asm_menu_main
+extern draw_png_thumb
 
 ; =============================================================================
-; Entry point
+; Entry point: int asm_menu_main(int argc, char** argv, char** envp)
 ; =============================================================================
-_start:
-    ; Parse argc, argv, envp from initial stack
-    mov     rbp, rsp
-    mov     r12, [rbp]              ; argc
-    lea     r13, [rbp + 8]          ; argv
+asm_menu_main:
+    push    rbp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi                ; argc
+    mov     r13, rsi                ; argv
+    mov     r14, rdx                ; envp
 
     lea     rax, [str_def_prompt]
     mov     [prompt_ptr], rax
@@ -220,8 +227,7 @@ _start:
     jmp     .arg_loop
 
 .args_done:
-    ; Locate envp = argv + (argc + 1) * 8
-    lea     r14, [r13 + r12*8 + 8]
+    ; Walk envp (already in r14)
 .env_loop:
     mov     rdi, [r14]
     test    rdi, rdi
@@ -509,17 +515,52 @@ read_stdin_items:
     test    rax, rax
     jz      .skip_empty
 .store_item:
-    ; Truncate display length at first NUL byte (e.g., fuzzel \0icon\x1f... metadata)
+    ; Split at first NUL byte: display text before NUL, optional "icon\x1f<path>" after NUL
+    mov     byte [rdi + rax], 0     ; NUL-terminate entire line in place (for icon path!)
     xor     r8d, r8d
 .nul_scan:
     cmp     r8d, eax
     jge     .nul_done
     cmp     byte [rdi + r8], 0
-    je      .nul_done
+    je      .nul_found
     inc     r8d
     jmp     .nul_scan
+.nul_found:
+    ; Check for "icon\x1f" (5 bytes) right after NUL
+    lea     r9d, [r8d + 6]
+    cmp     r9d, eax
+    jge     .nul_done
+    cmp     byte [rdi + r8 + 1], 'i'
+    jne     .nul_done
+    cmp     byte [rdi + r8 + 2], 'c'
+    jne     .nul_done
+    cmp     byte [rdi + r8 + 3], 'o'
+    jne     .nul_done
+    cmp     byte [rdi + r8 + 4], 'n'
+    jne     .nul_done
+    cmp     byte [rdi + r8 + 5], 0x1F
+    jne     .nul_done
+    lea     r10, [rdi + r8 + 6]
+    mov     [icon_ptrs + rcx*8], r10
 .nul_done:
-    mov     [item_ptrs + rcx*8], rdi
+    ; Trim leading spaces/tabs from display text so copied indented/newline text is never blank
+    xor     r9d, r9d
+.trim_lp:
+    cmp     r9d, r8d
+    jge     .trim_done
+    mov     dl, byte [rdi + r9]
+    cmp     dl, ' '
+    je      .trim_inc
+    cmp     dl, 9
+    je      .trim_inc
+    jmp     .trim_done
+.trim_inc:
+    inc     r9d
+    jmp     .trim_lp
+.trim_done:
+    lea     r10, [rdi + r9]
+    sub     r8d, r9d
+    mov     [item_ptrs + rcx*8], r10
     mov     [item_lens + rcx*4], r8d
     inc     ecx
 .skip_empty:
@@ -1638,17 +1679,74 @@ draw_utf8_text:
     je      .utf2
     cmp     al, 0xD1
     je      .utf2
+    ; Common 2-byte symbols (e.g., × = C3 97)
+    cmp     al, 0xC3
+    jne     .chk_utf3
+    test    r13d, r13d
+    jle     .t_done
+    movzx   ecx, byte [r12]
+    inc     r12
+    dec     r13d
+    cmp     cl, 0x97
+    jne     .t_lp
+    mov     eax, 'x' - 0x20
+    jmp     .emit_g
+.chk_utf3:
     cmp     al, 0xE0
     jb      .skip1
     cmp     al, 0xF0
-    jb      .skip2
+    jb      .utf3
     sub     r13d, 3
     add     r12, 3
     jmp     .t_lp
-.skip2:
-    sub     r13d, 2
+.utf3:
+    ; Map common 3-byte UTF-8 box-drawing & punctuation so copied terminal output is readable
+    cmp     r13d, 2
+    jl      .t_done
+    movzx   ecx, byte [r12]         ; byte 2
+    movzx   edx, byte [r12 + 1]     ; byte 3
     add     r12, 2
+    sub     r13d, 2
+    cmp     al, 0xE2
+    jne     .t_lp
+    cmp     cl, 0x94                ; box-drawing ─ │ ┌ ┐ └ ┘ ┼
+    jne     .u3_80
+    cmp     dl, 0x82                ; │
+    je      .emit_pipe
+    mov     eax, '-' - 0x20
+    jmp     .emit_g
+.emit_pipe:
+    mov     eax, '|' - 0x20
+    jmp     .emit_g
+.u3_80:
+    cmp     cl, 0x80                ; — – • …
+    jne     .u3_arr
+    cmp     dl, 0xA2                ; •
+    je      .emit_star
+    cmp     dl, 0xA6                ; …
+    je      .emit_dot
+    cmp     dl, 0x93                ; –
+    je      .emit_dash
+    cmp     dl, 0x94                ; —
+    je      .emit_dash
     jmp     .t_lp
+.u3_arr:
+    cmp     cl, 0x86                ; →
+    jne     .u3_bul
+    mov     eax, '>' - 0x20
+    jmp     .emit_g
+.u3_bul:
+    cmp     cl, 0x97                ; ● ○
+    jne     .t_lp
+.emit_star:
+    mov     eax, '*' - 0x20
+    jmp     .emit_g
+.emit_dot:
+    mov     eax, '.' - 0x20
+    jmp     .emit_g
+.emit_dash:
+    mov     eax, '-' - 0x20
+    jmp     .emit_g
 .skip1:
     dec     r13d
     inc     r12
@@ -1813,10 +1911,39 @@ render_and_present:
 .row_normal:
     mov     r8d, COL_TEXT
 .draw_row_txt:
-    mov     ecx, [filt_idx + rax*4]
+    mov     ecx, [filt_idx + rax*4] ; orig item index
+    mov     r10, [icon_ptrs + rcx*8]
+    mov     edx, PAD_X              ; text_x
+    test    r10, r10
+    jz      .no_icon
+
+    ; Draw 44x44 PNG thumbnail on left of row, shift text right by 58px
+    push    rax
+    push    rcx
+    push    r8
+    push    r10
+    ; SysV ABI: rdi=fb, esi=WIN_W, edx=win_h, ecx=dst_x, r8d=dst_y, r9d=box_sz, stack: path, item_idx
+    ; Align stack to 16 bytes before call
+    sub     rsp, 24
+    mov     [rsp + 0], r10          ; arg7: path
+    mov     [rsp + 8], rcx          ; arg8: item_idx
+    mov     rdi, [fb_ptr]
+    mov     esi, WIN_W
+    mov     edx, [win_h]
+    mov     ecx, PAD_X
+    lea     r8d, [ebx + 4]
+    mov     r9d, 44
+    call    draw_png_thumb
+    add     rsp, 24
+    pop     r10
+    pop     r8
+    pop     rcx
+    pop     rax
+    mov     edx, PAD_X + 58
+
+.no_icon:
     mov     rdi, [item_ptrs + rcx*8]
     mov     esi, [item_lens + rcx*4]
-    mov     edx, PAD_X
     lea     ecx, [ebx + 10]
     mov     r9d, WIN_W - PAD_X
     call    draw_utf8_text
