@@ -34,6 +34,7 @@ struct EngineConfig {
     bool            use_graph     = true;
     bool            enable_mtp    = true;
     bool            enable_ngram  = true;
+    bool            kv_q8         = true; // Q8_0 KV-cache (-47% KV RAM & ~1.8x faster long-ctx attention)
     int32_t         mtp_max_draft = 3; // max chained draft tokens (1..3)
     bool            verbose       = false;
 };
@@ -56,14 +57,23 @@ public:
     void reset_state();
 
     struct StateSnapshot {
-        int32_t               pos = 0;
+        int32_t               pos   = 0;
+        bool                  kv_q8 = false;
         std::vector<int32_t>  tokens;
         std::vector<uint16_t> k_cache;
         std::vector<uint16_t> v_cache;
+        std::vector<int8_t>   k_q8;
+        std::vector<uint16_t> k_sc;
+        std::vector<int8_t>   v_q8;
+        std::vector<uint16_t> v_sc;
         std::vector<float>    ssm_state;
         std::vector<float>    conv_state;
         std::vector<uint16_t> mtp_k_cache;
         std::vector<uint16_t> mtp_v_cache;
+        std::vector<int8_t>   mtp_k_q8;
+        std::vector<uint16_t> mtp_k_sc;
+        std::vector<int8_t>   mtp_v_q8;
+        std::vector<uint16_t> mtp_v_sc;
         std::vector<float>    h_last;
     };
 
@@ -97,7 +107,7 @@ public:
     int32_t max_ctx() const noexcept { return max_ctx_; }
     const ModelMeta& meta() const noexcept { return meta_; }
     bool using_zero_copy() const noexcept { return zero_copy_registered_; }
-    bool using_graph() const noexcept { return decode_graph_exec_ != nullptr; }
+    bool using_graph() const noexcept { return decode_graph_exec_[0] != nullptr; }
     bool has_mtp() const noexcept { return has_mtp_; }
     uint64_t model_sig() const noexcept { return model_sig_; }
     size_t weight_bytes() const noexcept { return total_weight_bytes_; }
@@ -151,8 +161,11 @@ private:
     void mtp_kv_fill(const int32_t* next_tokens, const float* d_h_seq, int32_t count, int32_t start_pos);
     bool try_ngram_draft(int32_t last_tok, int32_t& out_draft) const;
     int32_t sample_from_slot(int32_t slot, const SamplingParams& params, std::mt19937_64& rng);
-    void emit_decode_step_kernels();
-    void emit_verify_batch_kernels(int32_t M);
+    void emit_decode_step_kernels(int buf_idx);
+    void emit_verify_batch_kernels(int32_t M, int buf_idx);
+    void emit_draft_one_kernels();
+    float* active_ssm_state() const noexcept { return (ssm_buf_idx_ && d_ssm_ckpt_[0]) ? d_ssm_ckpt_[0] : d_ssm_state_; }
+    float* active_conv_state() const noexcept { return (ssm_buf_idx_ && d_conv_ckpt_[0]) ? d_conv_ckpt_[0] : d_conv_state_; }
     const float* signs_dev(int32_t width) const noexcept;
 
     struct MtpWeights {
@@ -182,14 +195,17 @@ private:
     bool      use_graph_     = true;
     bool      has_mtp_       = false;
     bool      enable_ngram_  = true;
+    bool      kv_q8_         = true;
     int32_t   mtp_max_draft_ = 3;
     bool      verbose_       = false;
     uint64_t  model_sig_     = 0;
     MtpWeights mtp_;
 
-    hipStream_t    stream_               = nullptr;
-    hipGraphExec_t decode_graph_exec_    = nullptr;
-    hipGraphExec_t verify_m2_graph_exec_ = nullptr;
+    int            ssm_buf_idx_             = 0;
+    hipStream_t    stream_                  = nullptr;
+    hipGraphExec_t decode_graph_exec_[2]    = {nullptr, nullptr};
+    hipGraphExec_t verify_m2_graph_exec_[2] = {nullptr, nullptr};
+    hipGraphExec_t draft_graph_exec_        = nullptr;
 
     // Weight backing storage: either hipHostRegister on mmap or a single hipMalloc arena
     bool        zero_copy_registered_ = false;
@@ -209,16 +225,24 @@ private:
     // Prism Hadamard signs on device (keyed by width: 5120, 6144, 17408)
     std::unordered_map<int32_t, float*> d_signs_;
 
-    // Persistent sequence state (KV cache + GDN recurrent state + Conv1D state + device pos)
-    uint16_t* d_k_cache_    = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim] FP16
-    uint16_t* d_v_cache_    = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim] FP16
-    float*    d_ssm_state_  = nullptr; // [n_gdn, num_v_heads, hd, hd] FP32
-    float*    d_conv_state_ = nullptr; // [n_gdn, conv_kernel - 1, conv_dim] FP32
-    int32_t*  d_pos_        = nullptr; // [1] device-resident sequence position for HIP Graph
+    // Persistent sequence state (KV cache FP16 or Q8_0 + GDN recurrent state + Conv1D state + device pos)
+    uint16_t* d_k_cache_     = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim] FP16
+    uint16_t* d_v_cache_     = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim] FP16
+    int8_t*   d_k_cache_q8_  = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim] Q8_0
+    uint16_t* d_k_scale_q8_  = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim/32] FP16
+    int8_t*   d_v_cache_q8_  = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim] Q8_0
+    uint16_t* d_v_scale_q8_  = nullptr; // [n_fa, max_ctx, n_head_kv, head_dim/32] FP16
+    float*    d_ssm_state_   = nullptr; // [n_gdn, num_v_heads, hd, hd] FP32
+    float*    d_conv_state_  = nullptr; // [n_gdn, conv_kernel - 1, conv_dim] FP32
+    int32_t*  d_pos_         = nullptr; // [1] device-resident sequence position for HIP Graph
 
     // MTP blk.64 state + GDN rollback checkpoints (allocated only when has_mtp_)
-    uint16_t* d_mtp_k_cache_ = nullptr; // [max_ctx, n_head_kv, head_dim] FP16
-    uint16_t* d_mtp_v_cache_ = nullptr; // [max_ctx, n_head_kv, head_dim] FP16
+    uint16_t* d_mtp_k_cache_    = nullptr; // [max_ctx, n_head_kv, head_dim] FP16
+    uint16_t* d_mtp_v_cache_    = nullptr; // [max_ctx, n_head_kv, head_dim] FP16
+    int8_t*   d_mtp_k_cache_q8_ = nullptr; // [max_ctx, n_head_kv, head_dim] Q8_0
+    uint16_t* d_mtp_k_scale_q8_ = nullptr; // [max_ctx, n_head_kv, head_dim/32] FP16
+    int8_t*   d_mtp_v_cache_q8_ = nullptr; // [max_ctx, n_head_kv, head_dim] Q8_0
+    uint16_t* d_mtp_v_scale_q8_ = nullptr; // [max_ctx, n_head_kv, head_dim/32] FP16
     float*    d_h_last_      = nullptr; // [n_embd] last trunk hidden state before output_norm
     float*    d_mtp_h_a_     = nullptr; // [n_embd] ping-pong draft hidden state
     float*    d_mtp_h_b_     = nullptr; // [n_embd]

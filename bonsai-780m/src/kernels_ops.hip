@@ -1042,7 +1042,7 @@ __global__ __launch_bounds__(256, 4) void k_q_gate_split_norm_rope_dpos(
     float* __restrict__ Q_out,
     float* __restrict__ gate_out,
     int M, int n_head, int head_dim, int rope_dim,
-    const int32_t* __restrict__ d_pos, float rope_theta, float eps)
+    const int32_t* __restrict__ d_pos, int pos_bias, float rope_theta, float eps)
 {
     __shared__ float s_wave[8];
     __shared__ float s_q[256];
@@ -1052,7 +1052,7 @@ __global__ __launch_bounds__(256, 4) void k_q_gate_split_norm_rope_dpos(
     const int d = threadIdx.x;
     if (h >= n_head || m >= M || d >= head_dim) return;
 
-    const int pos_offset = *d_pos;
+    const int pos_offset = *d_pos + pos_bias;
     const int64_t in_base  = (static_cast<int64_t>(m) * n_head + h) * (2 * head_dim);
     const int64_t out_base = (static_cast<int64_t>(m) * n_head + h) * head_dim;
 
@@ -1086,7 +1086,7 @@ __global__ __launch_bounds__(256, 4) void k_k_norm_rope_kv_write_dpos(
     uint16_t* __restrict__ K_cache,
     uint16_t* __restrict__ V_cache,
     int M, int n_kv_head, int head_dim, int rope_dim,
-    const int32_t* __restrict__ d_pos, float rope_theta, float eps)
+    const int32_t* __restrict__ d_pos, int pos_bias, float rope_theta, float eps)
 {
     __shared__ float s_wave[8];
     __shared__ float s_k[256];
@@ -1096,7 +1096,7 @@ __global__ __launch_bounds__(256, 4) void k_k_norm_rope_kv_write_dpos(
     const int d = threadIdx.x;
     if (h >= n_kv_head || m >= M || d >= head_dim) return;
 
-    const int pos_offset = *d_pos;
+    const int pos_offset = *d_pos + pos_bias;
     const int64_t in_base    = (static_cast<int64_t>(m) * n_kv_head + h) * head_dim;
     const int64_t cache_base = (static_cast<int64_t>(pos_offset + m) * n_kv_head + h) * head_dim;
 
@@ -1133,7 +1133,7 @@ __global__ __launch_bounds__(256, 2) void k_gqa_attention_gated_dpos(
     const uint16_t* __restrict__ K_cache,
     const uint16_t* __restrict__ V_cache,
     float* __restrict__ out,
-    int M, const int32_t* __restrict__ d_pos,
+    int M, const int32_t* __restrict__ d_pos, int pos_bias,
     int n_head, int n_kv_head, int head_dim,
     float scale)
 {
@@ -1144,7 +1144,7 @@ __global__ __launch_bounds__(256, 2) void k_gqa_attention_gated_dpos(
     const int d = threadIdx.x;
     if (h >= n_head || m >= M || d >= head_dim) return;
 
-    const int pos_offset = *d_pos;
+    const int pos_offset = *d_pos + pos_bias;
     const int kv_h       = h / (n_head / n_kv_head);
     const int seq_len    = pos_offset + m + 1;
 
@@ -1164,6 +1164,144 @@ __global__ __launch_bounds__(256, 2) void k_gqa_attention_gated_dpos(
         const uint16_t vb = v_ptr[static_cast<int64_t>(t) * kv_stride];
         const float k_d   = __half2float(*reinterpret_cast<const __half*>(&kb));
         const float v_d   = __half2float(*reinterpret_cast<const __half*>(&vb));
+
+        const float score = block_sum_256(q_d * k_d, s_wave);
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = expf(m_max - m_new);
+        const float p     = expf(score - m_new);
+        l_sum = l_sum * alpha + p;
+        o_acc = o_acc * alpha + p * v_d;
+        m_max = m_new;
+    }
+
+    float res = (l_sum > 0.0f) ? (o_acc / l_sum) : 0.0f;
+    if (gate != nullptr) {
+        const float g = gate[q_off];
+        res *= 1.0f / (1.0f + expf(-g));
+    }
+    out[q_off] = res;
+}
+
+// ============================================================================
+// 10. Pass 5: Q8_0 KV-Cache (group-32 Wave32 int8 + FP16 scale)
+// ============================================================================
+__device__ __forceinline__ void wave32_store_q8(
+    float val, int8_t* __restrict__ q_dst, uint16_t* __restrict__ sc_dst,
+    int64_t elem_off, int lane)
+{
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    const float d  = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * id);
+    q = max(-127, min(127, q));
+    q_dst[elem_off] = static_cast<int8_t>(q);
+    if (lane == 0) {
+        const __half dh = __float2half(d);
+        sc_dst[elem_off >> 5] = *reinterpret_cast<const uint16_t*>(&dh);
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void k_k_norm_rope_kv_write_q8(
+    const float* __restrict__ K_in,
+    const float* __restrict__ V_in,
+    const float* __restrict__ k_norm_w,
+    int8_t* __restrict__ K_q8, uint16_t* __restrict__ K_sc,
+    int8_t* __restrict__ V_q8, uint16_t* __restrict__ V_sc,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    int pos_offset, const int32_t* __restrict__ d_pos, int pos_bias,
+    float rope_theta, float eps)
+{
+    __shared__ float s_wave[8];
+    __shared__ float s_k[256];
+    __shared__ float s_kr[256];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= n_kv_head || m >= M || d >= head_dim) return;
+
+    const int p0 = (d_pos != nullptr) ? (*d_pos + pos_bias) : pos_offset;
+    const int64_t in_base    = (static_cast<int64_t>(m) * n_kv_head + h) * head_dim;
+    const int64_t cache_base = (static_cast<int64_t>(p0 + m) * n_kv_head + h) * head_dim;
+    const int lane = d & 31;
+
+    // Quantize & store V directly to Q8_0 cache
+    wave32_store_q8(V_in[in_base + d], V_q8, V_sc, cache_base + d, lane);
+
+    // K-RMSNorm
+    const float k_val    = K_in[in_base + d];
+    const float total_sq = block_sum_256(k_val * k_val, s_wave);
+    const float inv_rms  = rsqrtf(total_sq / static_cast<float>(head_dim) + eps);
+    s_k[d] = k_val * inv_rms * k_norm_w[d];
+    __syncthreads();
+
+    // Partial NeoX RoPE into s_kr
+    const int half_rot = rope_dim >> 1;
+    if (d < half_rot) {
+        const float freq  = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(rope_dim));
+        const float theta = static_cast<float>(p0 + m) * freq;
+        const float c     = cosf(theta);
+        const float s     = sinf(theta);
+        const float x0    = s_k[d];
+        const float x1    = s_k[d + half_rot];
+        s_kr[d]            = x0 * c - x1 * s;
+        s_kr[d + half_rot] = x0 * s + x1 * c;
+    } else if (d >= rope_dim) {
+        s_kr[d] = s_k[d];
+    }
+    __syncthreads();
+
+    // Quantize & store rotated K to Q8_0 cache
+    wave32_store_q8(s_kr[d], K_q8, K_sc, cache_base + d, lane);
+}
+
+__global__ __launch_bounds__(256, 2) void k_gqa_attention_gated_q8(
+    const float* __restrict__ Q,
+    const float* __restrict__ gate,
+    const int8_t* __restrict__ K_q8, const uint16_t* __restrict__ K_sc,
+    const int8_t* __restrict__ V_q8, const uint16_t* __restrict__ V_sc,
+    float* __restrict__ out,
+    int M, int pos_offset, const int32_t* __restrict__ d_pos, int pos_bias,
+    int n_head, int n_kv_head, int head_dim,
+    float scale)
+{
+    __shared__ float s_wave[8];
+
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= n_head || m >= M || d >= head_dim) return;
+
+    const int p0      = (d_pos != nullptr) ? (*d_pos + pos_bias) : pos_offset;
+    const int kv_h    = h / (n_head / n_kv_head);
+    const int seq_len = p0 + m + 1;
+
+    const int64_t q_off = (static_cast<int64_t>(m) * n_head + h) * head_dim + d;
+    const float q_d = Q[q_off] * scale;
+
+    const int64_t kv_stride = static_cast<int64_t>(n_kv_head) * head_dim;
+    const int64_t sc_stride = kv_stride >> 5;
+    const int64_t head_off  = static_cast<int64_t>(kv_h) * head_dim + d;
+    const int64_t sc_off    = head_off >> 5;
+
+    const int8_t*   kq_ptr = K_q8 + head_off;
+    const uint16_t* ks_ptr = K_sc + sc_off;
+    const int8_t*   vq_ptr = V_q8 + head_off;
+    const uint16_t* vs_ptr = V_sc + sc_off;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+
+    for (int t = 0; t < seq_len; ++t) {
+        const uint16_t ksb = ks_ptr[static_cast<int64_t>(t) * sc_stride];
+        const uint16_t vsb = vs_ptr[static_cast<int64_t>(t) * sc_stride];
+        const float ks = __half2float(*reinterpret_cast<const __half*>(&ksb));
+        const float vs = __half2float(*reinterpret_cast<const __half*>(&vsb));
+        const float k_d = static_cast<float>(kq_ptr[static_cast<int64_t>(t) * kv_stride]) * ks;
+        const float v_d = static_cast<float>(vq_ptr[static_cast<int64_t>(t) * kv_stride]) * vs;
 
         const float score = block_sum_256(q_d * k_d, s_wave);
         const float m_new = fmaxf(m_max, score);
@@ -1444,12 +1582,13 @@ void launch_q_gate_split_norm_rope_dpos(
     int M, int n_head, int head_dim, int rope_dim,
     const int32_t* d_pos, float rope_theta,
     float eps,
-    hipStream_t stream)
+    hipStream_t stream,
+    int pos_bias)
 {
     dim3 grid(n_head, M);
     k_q_gate_split_norm_rope_dpos<<<grid, head_dim, 0, stream>>>(
         q_gate_in, q_norm_w, Q_out, gate_out,
-        M, n_head, head_dim, rope_dim, d_pos, rope_theta, eps);
+        M, n_head, head_dim, rope_dim, d_pos, pos_bias, rope_theta, eps);
 }
 
 void launch_k_norm_rope_kv_write_dpos(
@@ -1461,12 +1600,13 @@ void launch_k_norm_rope_kv_write_dpos(
     int M, int n_kv_head, int head_dim, int rope_dim,
     const int32_t* d_pos, float rope_theta,
     float eps,
-    hipStream_t stream)
+    hipStream_t stream,
+    int pos_bias)
 {
     dim3 grid(n_kv_head, M);
     k_k_norm_rope_kv_write_dpos<<<grid, head_dim, 0, stream>>>(
         K_in, V_in, k_norm_w, K_cache, V_cache,
-        M, n_kv_head, head_dim, rope_dim, d_pos, rope_theta, eps);
+        M, n_kv_head, head_dim, rope_dim, d_pos, pos_bias, rope_theta, eps);
 }
 
 void launch_gqa_attention_gated_dpos(
@@ -1478,12 +1618,13 @@ void launch_gqa_attention_gated_dpos(
     int M, const int32_t* d_pos,
     int n_head, int n_kv_head, int head_dim,
     float scale,
-    hipStream_t stream)
+    hipStream_t stream,
+    int pos_bias)
 {
     dim3 grid(n_head, M);
     k_gqa_attention_gated_dpos<<<grid, head_dim, 0, stream>>>(
         Q, gate, K_cache, V_cache, out,
-        M, d_pos, n_head, n_kv_head, head_dim, scale);
+        M, d_pos, pos_bias, n_head, n_kv_head, head_dim, scale);
 }
 
 void launch_rmsnorm_hadamard_q8_batch(
@@ -1557,6 +1698,76 @@ void launch_rmsnorm_q8_batch(
     hipStream_t stream)
 {
     k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(x, weight, q8_out, M, D, 0, eps);
+}
+
+void launch_k_norm_rope_kv_write_q8(
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    int8_t* K_q8, uint16_t* K_sc,
+    int8_t* V_q8, uint16_t* V_sc,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    int pos_offset, float rope_theta,
+    float eps,
+    hipStream_t stream)
+{
+    dim3 grid(n_kv_head, M);
+    k_k_norm_rope_kv_write_q8<<<grid, head_dim, 0, stream>>>(
+        K_in, V_in, k_norm_w, K_q8, K_sc, V_q8, V_sc,
+        M, n_kv_head, head_dim, rope_dim, pos_offset, nullptr, 0, rope_theta, eps);
+}
+
+void launch_k_norm_rope_kv_write_q8_dpos(
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    int8_t* K_q8, uint16_t* K_sc,
+    int8_t* V_q8, uint16_t* V_sc,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    const int32_t* d_pos, float rope_theta,
+    float eps,
+    hipStream_t stream,
+    int pos_bias)
+{
+    dim3 grid(n_kv_head, M);
+    k_k_norm_rope_kv_write_q8<<<grid, head_dim, 0, stream>>>(
+        K_in, V_in, k_norm_w, K_q8, K_sc, V_q8, V_sc,
+        M, n_kv_head, head_dim, rope_dim, 0, d_pos, pos_bias, rope_theta, eps);
+}
+
+void launch_gqa_attention_gated_q8(
+    const float* Q,
+    const float* gate,
+    const int8_t* K_q8, const uint16_t* K_sc,
+    const int8_t* V_q8, const uint16_t* V_sc,
+    float* out,
+    int M, int pos_offset,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream)
+{
+    dim3 grid(n_head, M);
+    k_gqa_attention_gated_q8<<<grid, head_dim, 0, stream>>>(
+        Q, gate, K_q8, K_sc, V_q8, V_sc, out,
+        M, pos_offset, nullptr, 0, n_head, n_kv_head, head_dim, scale);
+}
+
+void launch_gqa_attention_gated_q8_dpos(
+    const float* Q,
+    const float* gate,
+    const int8_t* K_q8, const uint16_t* K_sc,
+    const int8_t* V_q8, const uint16_t* V_sc,
+    float* out,
+    int M, const int32_t* d_pos,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream,
+    int pos_bias)
+{
+    dim3 grid(n_head, M);
+    k_gqa_attention_gated_q8<<<grid, head_dim, 0, stream>>>(
+        Q, gate, K_q8, K_sc, V_q8, V_sc, out,
+        M, 0, d_pos, pos_bias, n_head, n_kv_head, head_dim, scale);
 }
 
 } // namespace bonsai

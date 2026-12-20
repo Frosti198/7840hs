@@ -46,6 +46,7 @@ void print_usage(const char* prog) {
         "  --mtp-draft <0..3>     MTP speculative draft tokens per step (default: 1, 0=off)\n"
         "  --no-mtp               Disable MTP speculative decoding\n"
         "  --no-ngram             Disable 4-gram lossless draft shortcut\n"
+        "  --kv-fp16              Use FP16 KV-cache instead of Q8_0 (default: Q8_0)\n"
         "  --server               Run OpenAI-compatible HTTP/SSE server + WebUI\n"
         "  --host <ip>            Server bind host (default: 127.0.0.1)\n"
         "  --port <int>           Server bind port (default: 8765)\n"
@@ -76,6 +77,7 @@ int main(int argc, char** argv) {
     bool    verbose     = false;
     bool    use_graph   = true;
     bool    enable_ngram = true;
+    bool    kv_q8        = true;
     int32_t mtp_draft   = 1;
     bool    server_mode = false;
     std::string host    = "127.0.0.1";
@@ -137,6 +139,8 @@ int main(int argc, char** argv) {
             mtp_draft = 0;
         } else if (arg == "--no-ngram") {
             enable_ngram = false;
+        } else if (arg == "--kv-fp16") {
+            kv_q8 = false;
         } else if (arg == "--server") {
             server_mode = true;
         } else if (arg == "--host") {
@@ -203,6 +207,7 @@ int main(int argc, char** argv) {
     cfg.use_graph     = use_graph;
     cfg.enable_mtp    = (mtp_draft > 0);
     cfg.enable_ngram  = enable_ngram;
+    cfg.kv_q8         = kv_q8;
     cfg.mtp_max_draft = std::max(1, mtp_draft);
     cfg.verbose       = verbose;
 

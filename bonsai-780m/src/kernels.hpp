@@ -479,7 +479,8 @@ void launch_q_gate_split_norm_rope_dpos(
     int M, int n_head, int head_dim, int rope_dim,
     const int32_t* d_pos, float rope_theta,
     float eps = 1e-6f,
-    hipStream_t stream = 0);
+    hipStream_t stream = 0,
+    int pos_bias = 0);
 
 void launch_k_norm_rope_kv_write_dpos(
     const float* K_in,
@@ -490,7 +491,8 @@ void launch_k_norm_rope_kv_write_dpos(
     int M, int n_kv_head, int head_dim, int rope_dim,
     const int32_t* d_pos, float rope_theta,
     float eps = 1e-6f,
-    hipStream_t stream = 0);
+    hipStream_t stream = 0,
+    int pos_bias = 0);
 
 void launch_gqa_attention_gated_dpos(
     const float* Q,
@@ -501,6 +503,54 @@ void launch_gqa_attention_gated_dpos(
     int M, const int32_t* d_pos,
     int n_head, int n_kv_head, int head_dim,
     float scale,
+    hipStream_t stream = 0,
+    int pos_bias = 0);
+
+// Pass 5: Q8_0 KV-Cache (group-32 int8 + FP16 scale -> -47% KV RAM & ~1.8x faster long-ctx attention)
+void launch_k_norm_rope_kv_write_q8(
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    int8_t* K_q8, uint16_t* K_sc,
+    int8_t* V_q8, uint16_t* V_sc,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    int pos_offset, float rope_theta,
+    float eps = 1e-6f,
     hipStream_t stream = 0);
+
+void launch_k_norm_rope_kv_write_q8_dpos(
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    int8_t* K_q8, uint16_t* K_sc,
+    int8_t* V_q8, uint16_t* V_sc,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    const int32_t* d_pos, float rope_theta,
+    float eps = 1e-6f,
+    hipStream_t stream = 0,
+    int pos_bias = 0);
+
+void launch_gqa_attention_gated_q8(
+    const float* Q,
+    const float* gate,
+    const int8_t* K_q8, const uint16_t* K_sc,
+    const int8_t* V_q8, const uint16_t* V_sc,
+    float* out,
+    int M, int pos_offset,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream = 0);
+
+void launch_gqa_attention_gated_q8_dpos(
+    const float* Q,
+    const float* gate,
+    const int8_t* K_q8, const uint16_t* K_sc,
+    const int8_t* V_q8, const uint16_t* V_sc,
+    float* out,
+    int M, const int32_t* d_pos,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream = 0,
+    int pos_bias = 0);
 
 } // namespace bonsai

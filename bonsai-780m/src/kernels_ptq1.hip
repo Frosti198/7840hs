@@ -698,6 +698,53 @@ __global__ __launch_bounds__(128, 4) void k_f32_matmul_w32(
     }
 }
 
+template <int M>
+__global__ __launch_bounds__(128, 4) void k_f32_matmul_w32_multi(
+    const float* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N, int K)
+{
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const int row = blockIdx.x * 4 + wid;
+    if (row >= N) return;
+
+    const float4* w4 = reinterpret_cast<const float4*>(W + static_cast<int64_t>(row) * K);
+    const int k4 = K / 4;
+
+    float sum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) sum[m] = 0.0f;
+
+    for (int i = lane; i < k4; i += 32) {
+        const float4 a = w4[i];
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 b = reinterpret_cast<const float4*>(X + static_cast<int64_t>(m) * K)[i];
+            sum[m] = __builtin_fmaf(a.x, b.x, sum[m]);
+            sum[m] = __builtin_fmaf(a.y, b.y, sum[m]);
+            sum[m] = __builtin_fmaf(a.z, b.z, sum[m]);
+            sum[m] = __builtin_fmaf(a.w, b.w, sum[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        #pragma unroll
+        for (int m = 0; m < M; ++m) sum[m] += __shfl_down(sum[m], offset, 32);
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            Y[static_cast<int64_t>(m) * N + row] = sum[m];
+        }
+    }
+}
+
 // ============================================================================
 // 7. Pass 2: Max-BW sdot4 PTQ1_0 GEMV (M=1 Decode)
 //    - 4 Wave32s/block (128 threads), 8 lanes/sub-group, 2 rows/sub-group -> 32 rows/block
@@ -1300,8 +1347,14 @@ void launch_f32_matmul(
     int M, int N, int K,
     hipStream_t stream)
 {
-    dim3 grid((N + 3) / 4, M);
-    k_f32_matmul_w32<<<grid, 128, 0, stream>>>(W, X, Y, M, N, K);
+    const int blocks = (N + 3) / 4;
+    if (M == 2)      k_f32_matmul_w32_multi<2><<<blocks, 128, 0, stream>>>(W, X, Y, N, K);
+    else if (M == 3) k_f32_matmul_w32_multi<3><<<blocks, 128, 0, stream>>>(W, X, Y, N, K);
+    else if (M == 4) k_f32_matmul_w32_multi<4><<<blocks, 128, 0, stream>>>(W, X, Y, N, K);
+    else {
+        dim3 grid(blocks, M);
+        k_f32_matmul_w32<<<grid, 128, 0, stream>>>(W, X, Y, M, N, K);
+    }
 }
 
 void launch_ptq1_gemv_sdot4(
