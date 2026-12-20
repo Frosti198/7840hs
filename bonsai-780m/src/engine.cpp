@@ -34,13 +34,47 @@ std::string blk_name(uint32_t il, const char* suffix) {
     return "blk." + std::to_string(il) + "." + suffix;
 }
 
-constexpr char kSnapMagic[16] = "BONSAI_SNAP_V3";
+constexpr char kSnapMagic[16] = "BONSAI_SNAP_V4";
+
+inline const char* kv_mode_name(KvCacheMode m) noexcept {
+    switch (m) {
+        case KvCacheMode::FP16: return "fp16";
+        case KvCacheMode::Q8_0: return "q8_0";
+        case KvCacheMode::TQ4:  return "tq4";
+        case KvCacheMode::TQ2:  return "tq2";
+    }
+    return "unknown";
+}
+
+inline size_t kv_head_q_bytes(KvCacheMode m, size_t head_dim) noexcept {
+    switch (m) {
+        case KvCacheMode::Q8_0: return head_dim;
+        case KvCacheMode::TQ4:  return head_dim / 2;
+        case KvCacheMode::TQ2:  return head_dim / 4;
+        case KvCacheMode::FP16: return 0;
+    }
+    return 0;
+}
+
+inline size_t kv_head_sc_count(KvCacheMode m, size_t head_dim) noexcept {
+    switch (m) {
+        case KvCacheMode::Q8_0: return head_dim / 32;
+        case KvCacheMode::TQ4:  return 1;
+        case KvCacheMode::TQ2:  return 1;
+        case KvCacheMode::FP16: return 0;
+    }
+    return 0;
+}
+
+inline int kv_tq_bits(KvCacheMode m) noexcept {
+    return (m == KvCacheMode::TQ2) ? 2 : 4;
+}
 
 struct SnapFileHeader {
     char     magic[16];
     uint64_t model_sig;
     int32_t  pos;
-    uint32_t flags; // bit0: has_mtp, bit1: kv_q8
+    uint32_t flags; // bit0: has_mtp, bits1..2: KvCacheMode (0=FP16, 1=Q8_0, 2=TQ4, 3=TQ2)
     uint64_t n_tokens;
     uint64_t n_k_cache;
     uint64_t n_v_cache;
@@ -62,7 +96,7 @@ inline void fnv1a_mix_u64(uint64_t& h, uint64_t v) noexcept {
     }
 }
 
-uint64_t compute_model_sig(size_t file_size, const ModelMeta& m, bool has_mtp, bool kv_q8) noexcept {
+uint64_t compute_model_sig(size_t file_size, const ModelMeta& m, bool has_mtp, KvCacheMode kv_mode) noexcept {
     uint64_t h = 14695981039346656037ULL;
     fnv1a_mix_u64(h, static_cast<uint64_t>(file_size));
     fnv1a_mix_u64(h, static_cast<uint64_t>(m.n_layer));
@@ -73,7 +107,7 @@ uint64_t compute_model_sig(size_t file_size, const ModelMeta& m, bool has_mtp, b
     fnv1a_mix_u64(h, static_cast<uint64_t>(m.ssm_state_size));
     fnv1a_mix_u64(h, static_cast<uint64_t>(m.ssm_conv_kernel));
     fnv1a_mix_u64(h, has_mtp ? 1ULL : 0ULL);
-    fnv1a_mix_u64(h, kv_q8   ? 1ULL : 0ULL);
+    fnv1a_mix_u64(h, static_cast<uint64_t>(kv_mode));
     return h;
 }
 
@@ -193,7 +227,7 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     prefill_chunk_ = std::max<int32_t>(1, cfg.prefill_chunk);
     use_graph_     = cfg.use_graph;
     enable_ngram_  = cfg.enable_ngram;
-    kv_q8_         = cfg.kv_q8;
+    kv_mode_       = cfg.kv_mode;
     mtp_max_draft_ = std::clamp<int32_t>(cfg.mtp_max_draft, 1, 3);
     verbose_       = cfg.verbose;
     pos_           = 0;
@@ -318,7 +352,7 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
         if (!ok) return false;
         has_mtp_ = true;
     }
-    model_sig_ = compute_model_sig(gguf.file_size(), meta_, has_mtp_, kv_q8_);
+    model_sig_ = compute_model_sig(gguf.file_size(), meta_, has_mtp_, kv_mode_);
 
     // Compute total trunk (+ optional MTP) weight bytes
     total_weight_bytes_ = 0;
@@ -345,16 +379,18 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
         }
     }
 
-    const size_t kv_layer_elems  = static_cast<size_t>(max_ctx_) * meta_.n_head_kv * meta_.head_dim;
-    const size_t kv_layer_scales = kv_layer_elems / 32;
+    const size_t kv_layer_heads  = static_cast<size_t>(max_ctx_) * meta_.n_head_kv;
+    const size_t kv_layer_elems  = kv_layer_heads * meta_.head_dim;
+    const size_t kv_layer_qbytes = kv_layer_heads * kv_head_q_bytes(kv_mode_, meta_.head_dim);
+    const size_t kv_layer_scales = kv_layer_heads * kv_head_sc_count(kv_mode_, meta_.head_dim);
     size_t kv_alloc_bytes = 0;
-    if (kv_q8_) {
-        const size_t q_bytes = static_cast<size_t>(n_fa_layers_) * kv_layer_elems * sizeof(int8_t);
+    if (kv_mode_ != KvCacheMode::FP16) {
+        const size_t q_bytes = static_cast<size_t>(n_fa_layers_) * kv_layer_qbytes;
         const size_t s_bytes = static_cast<size_t>(n_fa_layers_) * kv_layer_scales * sizeof(uint16_t);
-        if (!check_hip(hipMalloc(&d_k_cache_q8_, q_bytes), "hipMalloc(k_cache_q8)", err)) return false;
-        if (!check_hip(hipMalloc(&d_k_scale_q8_, s_bytes), "hipMalloc(k_scale_q8)", err)) return false;
-        if (!check_hip(hipMalloc(&d_v_cache_q8_, q_bytes), "hipMalloc(v_cache_q8)", err)) return false;
-        if (!check_hip(hipMalloc(&d_v_scale_q8_, s_bytes), "hipMalloc(v_scale_q8)", err)) return false;
+        if (!check_hip(hipMalloc(&d_k_cache_q8_, q_bytes), "hipMalloc(k_cache_q)", err)) return false;
+        if (!check_hip(hipMalloc(&d_k_scale_q8_, s_bytes), "hipMalloc(k_scale_q)", err)) return false;
+        if (!check_hip(hipMalloc(&d_v_cache_q8_, q_bytes), "hipMalloc(v_cache_q)", err)) return false;
+        if (!check_hip(hipMalloc(&d_v_scale_q8_, s_bytes), "hipMalloc(v_scale_q)", err)) return false;
         kv_alloc_bytes = 2 * (q_bytes + s_bytes);
     } else {
         const size_t kv_total_bytes = static_cast<size_t>(n_fa_layers_) * kv_layer_elems * sizeof(uint16_t);
@@ -403,13 +439,13 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     if (!check_hip(hipMalloc(&d_argmax_,     static_cast<size_t>(4) * sizeof(int32_t)), "hipMalloc(d_argmax)", err)) return false;
 
     if (has_mtp_) {
-        if (kv_q8_) {
-            const size_t mq_bytes = kv_layer_elems * sizeof(int8_t);
+        if (kv_mode_ != KvCacheMode::FP16) {
+            const size_t mq_bytes = kv_layer_qbytes;
             const size_t ms_bytes = kv_layer_scales * sizeof(uint16_t);
-            if (!check_hip(hipMalloc(&d_mtp_k_cache_q8_, mq_bytes), "hipMalloc(mtp_k_cache_q8)", err)) return false;
-            if (!check_hip(hipMalloc(&d_mtp_k_scale_q8_, ms_bytes), "hipMalloc(mtp_k_scale_q8)", err)) return false;
-            if (!check_hip(hipMalloc(&d_mtp_v_cache_q8_, mq_bytes), "hipMalloc(mtp_v_cache_q8)", err)) return false;
-            if (!check_hip(hipMalloc(&d_mtp_v_scale_q8_, ms_bytes), "hipMalloc(mtp_v_scale_q8)", err)) return false;
+            if (!check_hip(hipMalloc(&d_mtp_k_cache_q8_, mq_bytes), "hipMalloc(mtp_k_cache_q)", err)) return false;
+            if (!check_hip(hipMalloc(&d_mtp_k_scale_q8_, ms_bytes), "hipMalloc(mtp_k_scale_q)", err)) return false;
+            if (!check_hip(hipMalloc(&d_mtp_v_cache_q8_, mq_bytes), "hipMalloc(mtp_v_cache_q)", err)) return false;
+            if (!check_hip(hipMalloc(&d_mtp_v_scale_q8_, ms_bytes), "hipMalloc(mtp_v_scale_q)", err)) return false;
         } else {
             const size_t mtp_kv_bytes = kv_layer_elems * sizeof(uint16_t);
             if (!check_hip(hipMalloc(&d_mtp_k_cache_, mtp_kv_bytes), "hipMalloc(mtp_k_cache)", err)) return false;
@@ -542,7 +578,7 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     if (cfg.verbose) {
         const double state_mib = static_cast<double>(kv_alloc_bytes + ssm_total_bytes + conv_total_bytes) / (1024.0 * 1024.0);
         std::fprintf(stderr, "[engine] ready: %u layers (%d GDN + %d FullAttn), ctx=%d, kv=%s, states=%.1f MiB, graph=%d, verify_graph=%d, draft_graph=%d\n",
-                     meta_.n_layer, n_gdn_layers_, n_fa_layers_, max_ctx_, kv_q8_ ? "q8_0" : "fp16", state_mib,
+                     meta_.n_layer, n_gdn_layers_, n_fa_layers_, max_ctx_, kv_mode_name(kv_mode_), state_mib,
                      decode_graph_exec_[0] ? 1 : 0, verify_m2_graph_exec_[0] ? 1 : 0, draft_graph_exec_ ? 1 : 0);
     }
     return true;
@@ -560,9 +596,10 @@ void Engine::reset_state() {
     if (d_conv_state_) (void)hipMemsetAsync(d_conv_state_, 0, conv_total_bytes, stream_);
     if (d_pos_)        launch_set_pos(d_pos_, 0, stream_);
     if (has_mtp_) {
-        if (kv_q8_) {
-            const size_t mq_bytes = static_cast<size_t>(max_ctx_) * meta_.n_head_kv * meta_.head_dim * sizeof(int8_t);
-            const size_t ms_bytes = (static_cast<size_t>(max_ctx_) * meta_.n_head_kv * meta_.head_dim / 32) * sizeof(uint16_t);
+        if (kv_mode_ != KvCacheMode::FP16) {
+            const size_t heads    = static_cast<size_t>(max_ctx_) * meta_.n_head_kv;
+            const size_t mq_bytes = heads * kv_head_q_bytes(kv_mode_, meta_.head_dim);
+            const size_t ms_bytes = heads * kv_head_sc_count(kv_mode_, meta_.head_dim) * sizeof(uint16_t);
             if (d_mtp_k_cache_q8_) (void)hipMemsetAsync(d_mtp_k_cache_q8_, 0, mq_bytes, stream_);
             if (d_mtp_k_scale_q8_) (void)hipMemsetAsync(d_mtp_k_scale_q8_, 0, ms_bytes, stream_);
             if (d_mtp_v_cache_q8_) (void)hipMemsetAsync(d_mtp_v_cache_q8_, 0, mq_bytes, stream_);
@@ -579,33 +616,37 @@ bool Engine::save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& toke
     if (pos_ <= 0 || pos_ > max_ctx_) return false;
     (void)hipStreamSynchronize(stream_);
 
-    const size_t kv_stride_elems = static_cast<size_t>(meta_.n_head_kv) * meta_.head_dim;
-    const size_t layer_active    = static_cast<size_t>(pos_) * kv_stride_elems;
-    const size_t layer_cap       = static_cast<size_t>(max_ctx_) * kv_stride_elems;
-    const size_t layer_act_sc    = layer_active / 32;
-    const size_t layer_cap_sc    = layer_cap / 32;
+    const size_t active_heads    = static_cast<size_t>(pos_) * meta_.n_head_kv;
+    const size_t cap_heads       = static_cast<size_t>(max_ctx_) * meta_.n_head_kv;
+    const size_t layer_active    = active_heads * meta_.head_dim;
+    const size_t layer_cap       = cap_heads * meta_.head_dim;
+    const size_t layer_act_qb    = active_heads * kv_head_q_bytes(kv_mode_, meta_.head_dim);
+    const size_t layer_cap_qb    = cap_heads * kv_head_q_bytes(kv_mode_, meta_.head_dim);
+    const size_t layer_act_sc    = active_heads * kv_head_sc_count(kv_mode_, meta_.head_dim);
+    const size_t layer_cap_sc    = cap_heads * kv_head_sc_count(kv_mode_, meta_.head_dim);
     const size_t total_kv_elems  = static_cast<size_t>(n_fa_layers_) * layer_active;
+    const size_t total_kv_qbytes = static_cast<size_t>(n_fa_layers_) * layer_act_qb;
     const size_t total_kv_scales = static_cast<size_t>(n_fa_layers_) * layer_act_sc;
 
     const size_t ssm_elems  = static_cast<size_t>(n_gdn_layers_) * meta_.ssm_dt_rank * meta_.ssm_state_size * meta_.ssm_state_size;
     const size_t conv_elems = static_cast<size_t>(n_gdn_layers_) * (meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
 
     snap = StateSnapshot{};
-    snap.pos    = pos_;
-    snap.kv_q8  = kv_q8_;
-    snap.tokens = tokens;
+    snap.pos     = pos_;
+    snap.kv_mode = kv_mode_;
+    snap.tokens  = tokens;
     snap.ssm_state.resize(ssm_elems);
     snap.conv_state.resize(conv_elems);
 
-    if (kv_q8_) {
-        snap.k_q8.resize(total_kv_elems);
+    if (kv_mode_ != KvCacheMode::FP16) {
+        snap.k_q8.resize(total_kv_qbytes);
         snap.k_sc.resize(total_kv_scales);
-        snap.v_q8.resize(total_kv_elems);
+        snap.v_q8.resize(total_kv_qbytes);
         snap.v_sc.resize(total_kv_scales);
         for (int32_t l = 0; l < n_fa_layers_; ++l) {
-            if (hipMemcpy(snap.k_q8.data() + static_cast<size_t>(l) * layer_active, d_k_cache_q8_ + static_cast<size_t>(l) * layer_cap,    layer_active * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
+            if (hipMemcpy(snap.k_q8.data() + static_cast<size_t>(l) * layer_act_qb, d_k_cache_q8_ + static_cast<size_t>(l) * layer_cap_qb, layer_act_qb * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
             if (hipMemcpy(snap.k_sc.data() + static_cast<size_t>(l) * layer_act_sc, d_k_scale_q8_ + static_cast<size_t>(l) * layer_cap_sc, layer_act_sc * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
-            if (hipMemcpy(snap.v_q8.data() + static_cast<size_t>(l) * layer_active, d_v_cache_q8_ + static_cast<size_t>(l) * layer_cap,    layer_active * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
+            if (hipMemcpy(snap.v_q8.data() + static_cast<size_t>(l) * layer_act_qb, d_v_cache_q8_ + static_cast<size_t>(l) * layer_cap_qb, layer_act_qb * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
             if (hipMemcpy(snap.v_sc.data() + static_cast<size_t>(l) * layer_act_sc, d_v_scale_q8_ + static_cast<size_t>(l) * layer_cap_sc, layer_act_sc * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
         }
     } else {
@@ -620,14 +661,14 @@ bool Engine::save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& toke
     if (hipMemcpy(snap.conv_state.data(), active_conv_state(), conv_elems * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return false;
     if (has_mtp_) {
         snap.h_last.resize(meta_.n_embd);
-        if (kv_q8_) {
-            snap.mtp_k_q8.resize(layer_active);
+        if (kv_mode_ != KvCacheMode::FP16) {
+            snap.mtp_k_q8.resize(layer_act_qb);
             snap.mtp_k_sc.resize(layer_act_sc);
-            snap.mtp_v_q8.resize(layer_active);
+            snap.mtp_v_q8.resize(layer_act_qb);
             snap.mtp_v_sc.resize(layer_act_sc);
-            if (hipMemcpy(snap.mtp_k_q8.data(), d_mtp_k_cache_q8_, layer_active * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
+            if (hipMemcpy(snap.mtp_k_q8.data(), d_mtp_k_cache_q8_, layer_act_qb * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
             if (hipMemcpy(snap.mtp_k_sc.data(), d_mtp_k_scale_q8_, layer_act_sc * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
-            if (hipMemcpy(snap.mtp_v_q8.data(), d_mtp_v_cache_q8_, layer_active * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
+            if (hipMemcpy(snap.mtp_v_q8.data(), d_mtp_v_cache_q8_, layer_act_qb * sizeof(int8_t),   hipMemcpyDeviceToHost) != hipSuccess) return false;
             if (hipMemcpy(snap.mtp_v_sc.data(), d_mtp_v_scale_q8_, layer_act_sc * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) return false;
         } else {
             snap.mtp_k_cache.resize(layer_active);
@@ -641,29 +682,32 @@ bool Engine::save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& toke
 }
 
 bool Engine::restore_snapshot(const StateSnapshot& snap) {
-    if (snap.pos <= 0 || snap.pos > max_ctx_ || snap.kv_q8 != kv_q8_) return false;
+    if (snap.pos <= 0 || snap.pos > max_ctx_ || snap.kv_mode != kv_mode_) return false;
     (void)hipStreamSynchronize(stream_);
 
-    const size_t kv_stride_elems = static_cast<size_t>(meta_.n_head_kv) * meta_.head_dim;
-    const size_t layer_active    = static_cast<size_t>(snap.pos) * kv_stride_elems;
-    const size_t layer_cap       = static_cast<size_t>(max_ctx_) * kv_stride_elems;
-    const size_t layer_act_sc    = layer_active / 32;
-    const size_t layer_cap_sc    = layer_cap / 32;
+    const size_t active_heads = static_cast<size_t>(snap.pos) * meta_.n_head_kv;
+    const size_t cap_heads    = static_cast<size_t>(max_ctx_) * meta_.n_head_kv;
+    const size_t layer_active = active_heads * meta_.head_dim;
+    const size_t layer_cap    = cap_heads * meta_.head_dim;
+    const size_t layer_act_qb = active_heads * kv_head_q_bytes(kv_mode_, meta_.head_dim);
+    const size_t layer_cap_qb = cap_heads * kv_head_q_bytes(kv_mode_, meta_.head_dim);
+    const size_t layer_act_sc = active_heads * kv_head_sc_count(kv_mode_, meta_.head_dim);
+    const size_t layer_cap_sc = cap_heads * kv_head_sc_count(kv_mode_, meta_.head_dim);
 
     const size_t ssm_elems  = static_cast<size_t>(n_gdn_layers_) * meta_.ssm_dt_rank * meta_.ssm_state_size * meta_.ssm_state_size;
     const size_t conv_elems = static_cast<size_t>(n_gdn_layers_) * (meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
 
     if (snap.ssm_state.size() != ssm_elems || snap.conv_state.size() != conv_elems) return false;
 
-    if (kv_q8_) {
-        if (snap.k_q8.size() != static_cast<size_t>(n_fa_layers_) * layer_active ||
-            snap.v_q8.size() != static_cast<size_t>(n_fa_layers_) * layer_active ||
+    if (kv_mode_ != KvCacheMode::FP16) {
+        if (snap.k_q8.size() != static_cast<size_t>(n_fa_layers_) * layer_act_qb ||
+            snap.v_q8.size() != static_cast<size_t>(n_fa_layers_) * layer_act_qb ||
             snap.k_sc.size() != static_cast<size_t>(n_fa_layers_) * layer_act_sc ||
             snap.v_sc.size() != static_cast<size_t>(n_fa_layers_) * layer_act_sc) return false;
         for (int32_t l = 0; l < n_fa_layers_; ++l) {
-            if (hipMemcpy(d_k_cache_q8_ + static_cast<size_t>(l) * layer_cap,    snap.k_q8.data() + static_cast<size_t>(l) * layer_active, layer_active * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
+            if (hipMemcpy(d_k_cache_q8_ + static_cast<size_t>(l) * layer_cap_qb, snap.k_q8.data() + static_cast<size_t>(l) * layer_act_qb, layer_act_qb * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
             if (hipMemcpy(d_k_scale_q8_ + static_cast<size_t>(l) * layer_cap_sc, snap.k_sc.data() + static_cast<size_t>(l) * layer_act_sc, layer_act_sc * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
-            if (hipMemcpy(d_v_cache_q8_ + static_cast<size_t>(l) * layer_cap,    snap.v_q8.data() + static_cast<size_t>(l) * layer_active, layer_active * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
+            if (hipMemcpy(d_v_cache_q8_ + static_cast<size_t>(l) * layer_cap_qb, snap.v_q8.data() + static_cast<size_t>(l) * layer_act_qb, layer_act_qb * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
             if (hipMemcpy(d_v_scale_q8_ + static_cast<size_t>(l) * layer_cap_sc, snap.v_sc.data() + static_cast<size_t>(l) * layer_act_sc, layer_act_sc * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
         }
     } else {
@@ -678,12 +722,12 @@ bool Engine::restore_snapshot(const StateSnapshot& snap) {
     if (hipMemcpy(d_ssm_state_,  snap.ssm_state.data(),  ssm_elems  * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
     if (hipMemcpy(d_conv_state_, snap.conv_state.data(), conv_elems * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
     if (has_mtp_ && snap.h_last.size() == meta_.n_embd) {
-        if (kv_q8_ && snap.mtp_k_q8.size() == layer_active && snap.mtp_k_sc.size() == layer_act_sc) {
-            if (hipMemcpy(d_mtp_k_cache_q8_, snap.mtp_k_q8.data(), layer_active * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
+        if (kv_mode_ != KvCacheMode::FP16 && snap.mtp_k_q8.size() == layer_act_qb && snap.mtp_k_sc.size() == layer_act_sc) {
+            if (hipMemcpy(d_mtp_k_cache_q8_, snap.mtp_k_q8.data(), layer_act_qb * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
             if (hipMemcpy(d_mtp_k_scale_q8_, snap.mtp_k_sc.data(), layer_act_sc * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
-            if (hipMemcpy(d_mtp_v_cache_q8_, snap.mtp_v_q8.data(), layer_active * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
+            if (hipMemcpy(d_mtp_v_cache_q8_, snap.mtp_v_q8.data(), layer_act_qb * sizeof(int8_t),   hipMemcpyHostToDevice) != hipSuccess) return false;
             if (hipMemcpy(d_mtp_v_scale_q8_, snap.mtp_v_sc.data(), layer_act_sc * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
-        } else if (!kv_q8_ && snap.mtp_k_cache.size() == layer_active && snap.mtp_v_cache.size() == layer_active) {
+        } else if (kv_mode_ == KvCacheMode::FP16 && snap.mtp_k_cache.size() == layer_active && snap.mtp_v_cache.size() == layer_active) {
             if (hipMemcpy(d_mtp_k_cache_, snap.mtp_k_cache.data(), layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
             if (hipMemcpy(d_mtp_v_cache_, snap.mtp_v_cache.data(), layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
         }
@@ -704,25 +748,26 @@ bool Engine::restore_snapshot(const StateSnapshot& snap) {
 bool Engine::save_snapshot_file(const StateSnapshot& snap, const std::string& path, uint64_t model_sig) {
     if (snap.pos <= 0 || snap.tokens.size() != static_cast<size_t>(snap.pos)) return false;
 
+    const bool is_quant = (snap.kv_mode != KvCacheMode::FP16);
     SnapFileHeader hdr{};
     std::memcpy(hdr.magic, kSnapMagic, sizeof(hdr.magic));
     hdr.model_sig     = model_sig;
     hdr.pos           = snap.pos;
     const bool has_mtp = !snap.h_last.empty() &&
-        (snap.kv_q8 ? (!snap.mtp_k_q8.empty() && !snap.mtp_k_sc.empty())
-                    : (!snap.mtp_k_cache.empty() && !snap.mtp_v_cache.empty()));
-    hdr.flags         = (has_mtp ? 1U : 0U) | (snap.kv_q8 ? 2U : 0U);
+        (is_quant ? (!snap.mtp_k_q8.empty() && !snap.mtp_k_sc.empty())
+                  : (!snap.mtp_k_cache.empty() && !snap.mtp_v_cache.empty()));
+    hdr.flags         = (has_mtp ? 1U : 0U) | ((static_cast<uint32_t>(snap.kv_mode) & 3U) << 1);
     hdr.n_tokens      = snap.tokens.size();
-    hdr.n_k_cache     = snap.kv_q8 ? snap.k_q8.size() : snap.k_cache.size();
-    hdr.n_v_cache     = snap.kv_q8 ? snap.v_q8.size() : snap.v_cache.size();
-    hdr.n_k_scale     = snap.kv_q8 ? snap.k_sc.size() : 0;
-    hdr.n_v_scale     = snap.kv_q8 ? snap.v_sc.size() : 0;
+    hdr.n_k_cache     = is_quant ? snap.k_q8.size() : snap.k_cache.size();
+    hdr.n_v_cache     = is_quant ? snap.v_q8.size() : snap.v_cache.size();
+    hdr.n_k_scale     = is_quant ? snap.k_sc.size() : 0;
+    hdr.n_v_scale     = is_quant ? snap.v_sc.size() : 0;
     hdr.n_ssm_state   = snap.ssm_state.size();
     hdr.n_conv_state  = snap.conv_state.size();
-    hdr.n_mtp_k_cache = has_mtp ? (snap.kv_q8 ? snap.mtp_k_q8.size() : snap.mtp_k_cache.size()) : 0;
-    hdr.n_mtp_v_cache = has_mtp ? (snap.kv_q8 ? snap.mtp_v_q8.size() : snap.mtp_v_cache.size()) : 0;
-    hdr.n_mtp_k_scale = (has_mtp && snap.kv_q8) ? snap.mtp_k_sc.size() : 0;
-    hdr.n_mtp_v_scale = (has_mtp && snap.kv_q8) ? snap.mtp_v_sc.size() : 0;
+    hdr.n_mtp_k_cache = has_mtp ? (is_quant ? snap.mtp_k_q8.size() : snap.mtp_k_cache.size()) : 0;
+    hdr.n_mtp_v_cache = has_mtp ? (is_quant ? snap.mtp_v_q8.size() : snap.mtp_v_cache.size()) : 0;
+    hdr.n_mtp_k_scale = (has_mtp && is_quant) ? snap.mtp_k_sc.size() : 0;
+    hdr.n_mtp_v_scale = (has_mtp && is_quant) ? snap.mtp_v_sc.size() : 0;
     hdr.n_h_last      = has_mtp ? snap.h_last.size() : 0;
 
     const std::string tmp_path = path + ".tmp." + std::to_string(::getpid());
@@ -739,14 +784,14 @@ bool Engine::save_snapshot_file(const StateSnapshot& snap, const std::string& pa
 
         ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         bool ok = ofs.good() && write_vec(snap.tokens, hdr.n_tokens);
-        if (snap.kv_q8) {
+        if (is_quant) {
             ok = ok && write_vec(snap.k_q8, hdr.n_k_cache) && write_vec(snap.v_q8, hdr.n_v_cache)
                     && write_vec(snap.k_sc, hdr.n_k_scale) && write_vec(snap.v_sc, hdr.n_v_scale);
         } else {
             ok = ok && write_vec(snap.k_cache, hdr.n_k_cache) && write_vec(snap.v_cache, hdr.n_v_cache);
         }
         ok = ok && write_vec(snap.ssm_state, hdr.n_ssm_state) && write_vec(snap.conv_state, hdr.n_conv_state);
-        if (snap.kv_q8) {
+        if (is_quant) {
             ok = ok && write_vec(snap.mtp_k_q8, hdr.n_mtp_k_cache) && write_vec(snap.mtp_v_q8, hdr.n_mtp_v_cache)
                     && write_vec(snap.mtp_k_sc, hdr.n_mtp_k_scale) && write_vec(snap.mtp_v_sc, hdr.n_mtp_v_scale);
         } else {
@@ -784,8 +829,9 @@ bool Engine::load_snapshot_file(StateSnapshot& snap, const std::string& path, ui
     if (hdr.model_sig != model_sig) return false;
     if (hdr.pos <= 0 || hdr.n_tokens != static_cast<uint64_t>(hdr.pos)) return false;
 
-    const bool kv_q8 = (hdr.flags & 2U) != 0;
-    const uint64_t kv_elem_sz = kv_q8 ? sizeof(int8_t) : sizeof(uint16_t);
+    const auto kv_mode = static_cast<KvCacheMode>((hdr.flags >> 1) & 3U);
+    const bool is_quant = (kv_mode != KvCacheMode::FP16);
+    const uint64_t kv_elem_sz = is_quant ? sizeof(int8_t) : sizeof(uint16_t);
     const uint64_t expected_bytes =
         sizeof(SnapFileHeader) +
         hdr.n_tokens      * sizeof(int32_t)  +
@@ -803,8 +849,8 @@ bool Engine::load_snapshot_file(StateSnapshot& snap, const std::string& path, ui
     if (static_cast<uint64_t>(file_len) != expected_bytes) return false;
 
     StateSnapshot tmp;
-    tmp.pos   = hdr.pos;
-    tmp.kv_q8 = kv_q8;
+    tmp.pos     = hdr.pos;
+    tmp.kv_mode = kv_mode;
 
     auto read_vec = [&](auto& vec, uint64_t count) -> bool {
         vec.resize(static_cast<size_t>(count));
@@ -815,14 +861,14 @@ bool Engine::load_snapshot_file(StateSnapshot& snap, const std::string& path, ui
     };
 
     bool ok = read_vec(tmp.tokens, hdr.n_tokens);
-    if (kv_q8) {
+    if (is_quant) {
         ok = ok && read_vec(tmp.k_q8, hdr.n_k_cache) && read_vec(tmp.v_q8, hdr.n_v_cache)
                 && read_vec(tmp.k_sc, hdr.n_k_scale) && read_vec(tmp.v_sc, hdr.n_v_scale);
     } else {
         ok = ok && read_vec(tmp.k_cache, hdr.n_k_cache) && read_vec(tmp.v_cache, hdr.n_v_cache);
     }
     ok = ok && read_vec(tmp.ssm_state, hdr.n_ssm_state) && read_vec(tmp.conv_state, hdr.n_conv_state);
-    if (kv_q8) {
+    if (is_quant) {
         ok = ok && read_vec(tmp.mtp_k_q8, hdr.n_mtp_k_cache) && read_vec(tmp.mtp_v_q8, hdr.n_mtp_v_cache)
                 && read_vec(tmp.mtp_k_sc, hdr.n_mtp_k_scale) && read_vec(tmp.mtp_v_sc, hdr.n_mtp_v_scale);
     } else {
@@ -929,7 +975,19 @@ void Engine::emit_decode_step_kernels(int buf_idx) {
 
             launch_q_gate_split_norm_rope_dpos(d_qgate, L.attn_q_norm, d_q, d_gate,
                                                1, n_head, head_dim, rope_dim, d_pos_, theta, eps, stream_);
-            if (kv_q8_) {
+            if (kv_mode_ == KvCacheMode::TQ4 || kv_mode_ == KvCacheMode::TQ2) {
+                const int bits = kv_tq_bits(kv_mode_);
+                const size_t q_stride  = static_cast<size_t>(max_ctx_) * n_head_kv * kv_head_q_bytes(kv_mode_, head_dim);
+                const size_t sc_stride = static_cast<size_t>(max_ctx_) * n_head_kv;
+                auto* kq = reinterpret_cast<uint8_t*>(d_k_cache_q8_) + static_cast<size_t>(L.fa_idx) * q_stride;
+                auto* ks = d_k_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
+                auto* vq = reinterpret_cast<uint8_t*>(d_v_cache_q8_) + static_cast<size_t>(L.fa_idx) * q_stride;
+                auto* vs = d_v_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
+                launch_k_norm_rope_kv_write_tq_dpos(bits, d_k, d_v, L.attn_k_norm, kq, ks, vq, vs,
+                                                    1, n_head_kv, head_dim, rope_dim, d_pos_, theta, eps, stream_);
+                launch_gqa_attention_gated_tq_dpos(bits, d_q, d_gate, kq, ks, vq, vs, d_attn_out,
+                                                   1, d_pos_, n_head, n_head_kv, head_dim, attn_scale, stream_);
+            } else if (kv_mode_ == KvCacheMode::Q8_0) {
                 const size_t sc_stride = kv_layer_stride / 32;
                 int8_t*   kq = d_k_cache_q8_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
                 uint16_t* ks = d_k_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
@@ -1106,7 +1164,19 @@ bool Engine::forward_chunk(const int32_t* token_ids, int32_t M, bool compute_log
 
             launch_q_gate_split_norm_rope(d_qgate, L.attn_q_norm, d_q, d_gate,
                                           M, n_head, head_dim, rope_dim, pos_, theta, eps, stream_);
-            if (kv_q8_) {
+            if (kv_mode_ == KvCacheMode::TQ4 || kv_mode_ == KvCacheMode::TQ2) {
+                const int bits = kv_tq_bits(kv_mode_);
+                const size_t q_stride  = static_cast<size_t>(max_ctx_) * n_head_kv * kv_head_q_bytes(kv_mode_, head_dim);
+                const size_t sc_stride = static_cast<size_t>(max_ctx_) * n_head_kv;
+                auto* kq = reinterpret_cast<uint8_t*>(d_k_cache_q8_) + static_cast<size_t>(L.fa_idx) * q_stride;
+                auto* ks = d_k_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
+                auto* vq = reinterpret_cast<uint8_t*>(d_v_cache_q8_) + static_cast<size_t>(L.fa_idx) * q_stride;
+                auto* vs = d_v_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
+                launch_k_norm_rope_kv_write_tq(bits, d_k, d_v, L.attn_k_norm, kq, ks, vq, vs,
+                                               M, n_head_kv, head_dim, rope_dim, pos_, theta, eps, stream_);
+                launch_gqa_attention_gated_tq(bits, d_q, d_gate, kq, ks, vq, vs, d_attn_out,
+                                              M, pos_, n_head, n_head_kv, head_dim, attn_scale, stream_);
+            } else if (kv_mode_ == KvCacheMode::Q8_0) {
                 const size_t sc_stride = kv_layer_stride / 32;
                 int8_t*   kq = d_k_cache_q8_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
                 uint16_t* ks = d_k_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
@@ -1334,7 +1404,12 @@ void Engine::mtp_kv_fill(const int32_t* next_tokens, const float* d_h_seq, int32
         float* d_v = d_buf_b_ + static_cast<size_t>(b) * kv_dim;
         launch_q4_0_gemv_sdot4(mtp_.attn_k, d_q8_act_, d_k, b, kv_dim, n_embd, nullptr, stream_);
         launch_q4_0_gemv_sdot4(mtp_.attn_v, d_q8_act_, d_v, b, kv_dim, n_embd, nullptr, stream_);
-        if (kv_q8_) {
+        if (kv_mode_ == KvCacheMode::TQ4 || kv_mode_ == KvCacheMode::TQ2) {
+            launch_k_norm_rope_kv_write_tq(kv_tq_bits(kv_mode_), d_k, d_v, mtp_.attn_k_norm,
+                                           reinterpret_cast<uint8_t*>(d_mtp_k_cache_q8_), d_mtp_k_scale_q8_,
+                                           reinterpret_cast<uint8_t*>(d_mtp_v_cache_q8_), d_mtp_v_scale_q8_,
+                                           b, n_head_kv, head_dim, rope_dim, start_pos + off, theta, eps, stream_);
+        } else if (kv_mode_ == KvCacheMode::Q8_0) {
             launch_k_norm_rope_kv_write_q8(d_k, d_v, mtp_.attn_k_norm,
                                            d_mtp_k_cache_q8_, d_mtp_k_scale_q8_,
                                            d_mtp_v_cache_q8_, d_mtp_v_scale_q8_,
@@ -1387,7 +1462,17 @@ int32_t Engine::mtp_draft_one(int32_t tok_id, const float* d_h_in, float* d_h_ou
 
     launch_q_gate_split_norm_rope(d_qgate, mtp_.attn_q_norm, d_q, d_gate,
                                   1, n_head, head_dim, rope_dim, mtp_pos, theta, eps, stream_);
-    if (kv_q8_) {
+    if (kv_mode_ == KvCacheMode::TQ4 || kv_mode_ == KvCacheMode::TQ2) {
+        const int bits = kv_tq_bits(kv_mode_);
+        auto* kq = reinterpret_cast<uint8_t*>(d_mtp_k_cache_q8_);
+        auto* vq = reinterpret_cast<uint8_t*>(d_mtp_v_cache_q8_);
+        launch_k_norm_rope_kv_write_tq(bits, d_k, d_v, mtp_.attn_k_norm,
+                                       kq, d_mtp_k_scale_q8_, vq, d_mtp_v_scale_q8_,
+                                       1, n_head_kv, head_dim, rope_dim, mtp_pos, theta, eps, stream_);
+        launch_gqa_attention_gated_tq(bits, d_q, d_gate,
+                                      kq, d_mtp_k_scale_q8_, vq, d_mtp_v_scale_q8_,
+                                      d_attn_out, 1, mtp_pos, n_head, n_head_kv, head_dim, scale, stream_);
+    } else if (kv_mode_ == KvCacheMode::Q8_0) {
         launch_k_norm_rope_kv_write_q8(d_k, d_v, mtp_.attn_k_norm,
                                        d_mtp_k_cache_q8_, d_mtp_k_scale_q8_,
                                        d_mtp_v_cache_q8_, d_mtp_v_scale_q8_,
@@ -1463,7 +1548,17 @@ void Engine::emit_draft_one_kernels() {
 
     launch_q_gate_split_norm_rope_dpos(d_qgate, mtp_.attn_q_norm, d_q, d_gate,
                                        1, n_head, head_dim, rope_dim, d_pos_, theta, eps, stream_, -1);
-    if (kv_q8_) {
+    if (kv_mode_ == KvCacheMode::TQ4 || kv_mode_ == KvCacheMode::TQ2) {
+        const int bits = kv_tq_bits(kv_mode_);
+        auto* kq = reinterpret_cast<uint8_t*>(d_mtp_k_cache_q8_);
+        auto* vq = reinterpret_cast<uint8_t*>(d_mtp_v_cache_q8_);
+        launch_k_norm_rope_kv_write_tq_dpos(bits, d_k, d_v, mtp_.attn_k_norm,
+                                            kq, d_mtp_k_scale_q8_, vq, d_mtp_v_scale_q8_,
+                                            1, n_head_kv, head_dim, rope_dim, d_pos_, theta, eps, stream_, -1);
+        launch_gqa_attention_gated_tq_dpos(bits, d_q, d_gate,
+                                           kq, d_mtp_k_scale_q8_, vq, d_mtp_v_scale_q8_,
+                                           d_attn_out, 1, d_pos_, n_head, n_head_kv, head_dim, scale, stream_, -1);
+    } else if (kv_mode_ == KvCacheMode::Q8_0) {
         launch_k_norm_rope_kv_write_q8_dpos(d_k, d_v, mtp_.attn_k_norm,
                                             d_mtp_k_cache_q8_, d_mtp_k_scale_q8_,
                                             d_mtp_v_cache_q8_, d_mtp_v_scale_q8_,
@@ -1552,7 +1647,19 @@ void Engine::emit_verify_batch_kernels(int32_t M, int buf_idx) {
 
             launch_q_gate_split_norm_rope_dpos(d_qgate, L.attn_q_norm, d_q, d_gate,
                                                M, n_head, head_dim, rope_dim, d_pos_, theta, eps, stream_);
-            if (kv_q8_) {
+            if (kv_mode_ == KvCacheMode::TQ4 || kv_mode_ == KvCacheMode::TQ2) {
+                const int bits = kv_tq_bits(kv_mode_);
+                const size_t q_stride  = static_cast<size_t>(max_ctx_) * n_head_kv * kv_head_q_bytes(kv_mode_, head_dim);
+                const size_t sc_stride = static_cast<size_t>(max_ctx_) * n_head_kv;
+                auto* kq = reinterpret_cast<uint8_t*>(d_k_cache_q8_) + static_cast<size_t>(L.fa_idx) * q_stride;
+                auto* ks = d_k_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
+                auto* vq = reinterpret_cast<uint8_t*>(d_v_cache_q8_) + static_cast<size_t>(L.fa_idx) * q_stride;
+                auto* vs = d_v_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;
+                launch_k_norm_rope_kv_write_tq_dpos(bits, d_k, d_v, L.attn_k_norm, kq, ks, vq, vs,
+                                                    M, n_head_kv, head_dim, rope_dim, d_pos_, theta, eps, stream_);
+                launch_gqa_attention_gated_tq_dpos(bits, d_q, d_gate, kq, ks, vq, vs, d_attn_out,
+                                                   M, d_pos_, n_head, n_head_kv, head_dim, attn_scale, stream_);
+            } else if (kv_mode_ == KvCacheMode::Q8_0) {
                 const size_t sc_stride = kv_layer_stride / 32;
                 int8_t*   kq = d_k_cache_q8_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
                 uint16_t* ks = d_k_scale_q8_ + static_cast<size_t>(L.fa_idx) * sc_stride;

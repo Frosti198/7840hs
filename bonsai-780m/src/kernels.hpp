@@ -553,4 +553,57 @@ void launch_gqa_attention_gated_q8_dpos(
     hipStream_t stream = 0,
     int pos_bias = 0);
 
+// Pass 6: TurboQuant KV-Cache (FWHT-256 + Rademacher signs + Lloyd-Max centroids)
+//   bits = 4 (TQ4): 128 B packed + 2 B FP16 sigma = 130 B/head (3.94x vs FP16, +20.2 dB SNR)
+//   bits = 2 (TQ2):  64 B packed + 2 B FP16 sigma =  66 B/head (7.76x vs FP16,  +9.3 dB SNR)
+void launch_k_norm_rope_kv_write_tq(
+    int bits,
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    uint8_t* K_tq, uint16_t* K_sc,
+    uint8_t* V_tq, uint16_t* V_sc,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    int pos_offset, float rope_theta,
+    float eps = 1e-6f,
+    hipStream_t stream = 0);
+
+void launch_k_norm_rope_kv_write_tq_dpos(
+    int bits,
+    const float* K_in,
+    const float* V_in,
+    const float* k_norm_w,
+    uint8_t* K_tq, uint16_t* K_sc,
+    uint8_t* V_tq, uint16_t* V_sc,
+    int M, int n_kv_head, int head_dim, int rope_dim,
+    const int32_t* d_pos, float rope_theta,
+    float eps = 1e-6f,
+    hipStream_t stream = 0,
+    int pos_bias = 0);
+
+void launch_gqa_attention_gated_tq(
+    int bits,
+    const float* Q,
+    const float* gate,
+    const uint8_t* K_tq, const uint16_t* K_sc,
+    const uint8_t* V_tq, const uint16_t* V_sc,
+    float* out,
+    int M, int pos_offset,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream = 0);
+
+void launch_gqa_attention_gated_tq_dpos(
+    int bits,
+    const float* Q,
+    const float* gate,
+    const uint8_t* K_tq, const uint16_t* K_sc,
+    const uint8_t* V_tq, const uint16_t* V_sc,
+    float* out,
+    int M, const int32_t* d_pos,
+    int n_head, int n_kv_head, int head_dim,
+    float scale,
+    hipStream_t stream = 0,
+    int pos_bias = 0);
+
 } // namespace bonsai

@@ -27,6 +27,13 @@ enum class WeightAllocMode {
     DeviceAlloc  // hipMalloc arena + MADV_DONTNEED
 };
 
+enum class KvCacheMode : uint32_t {
+    FP16 = 0,
+    Q8_0 = 1,
+    TQ4  = 2, // TurboQuant 4-bit (FWHT-256 + 16 Lloyd-Max centroids, 130 B/head, 3.94x vs FP16)
+    TQ2  = 3  // TurboQuant 2-bit (FWHT-256 +  4 Lloyd-Max centroids,  66 B/head, 7.76x vs FP16)
+};
+
 struct EngineConfig {
     int32_t         max_ctx       = 2048;
     int32_t         prefill_chunk = 256;
@@ -34,7 +41,7 @@ struct EngineConfig {
     bool            use_graph     = true;
     bool            enable_mtp    = true;
     bool            enable_ngram  = true;
-    bool            kv_q8         = true; // Q8_0 KV-cache (-47% KV RAM & ~1.8x faster long-ctx attention)
+    KvCacheMode     kv_mode       = KvCacheMode::TQ4;
     int32_t         mtp_max_draft = 3; // max chained draft tokens (1..3)
     bool            verbose       = false;
 };
@@ -57,8 +64,8 @@ public:
     void reset_state();
 
     struct StateSnapshot {
-        int32_t               pos   = 0;
-        bool                  kv_q8 = false;
+        int32_t               pos     = 0;
+        KvCacheMode           kv_mode = KvCacheMode::FP16;
         std::vector<int32_t>  tokens;
         std::vector<uint16_t> k_cache;
         std::vector<uint16_t> v_cache;
@@ -195,7 +202,7 @@ private:
     bool      use_graph_     = true;
     bool      has_mtp_       = false;
     bool      enable_ngram_  = true;
-    bool      kv_q8_         = true;
+    KvCacheMode kv_mode_     = KvCacheMode::TQ4;
     int32_t   mtp_max_draft_ = 3;
     bool      verbose_       = false;
     uint64_t  model_sig_     = 0;
