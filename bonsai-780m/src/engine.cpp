@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -33,6 +34,44 @@ std::string blk_name(uint32_t il, const char* suffix) {
     return "blk." + std::to_string(il) + "." + suffix;
 }
 
+constexpr char kSnapMagic[16] = "BONSAI_SNAP_V2";
+
+struct SnapFileHeader {
+    char     magic[16];
+    uint64_t model_sig;
+    int32_t  pos;
+    uint32_t has_mtp;
+    uint64_t n_tokens;
+    uint64_t n_k_cache;
+    uint64_t n_v_cache;
+    uint64_t n_ssm_state;
+    uint64_t n_conv_state;
+    uint64_t n_mtp_k_cache;
+    uint64_t n_mtp_v_cache;
+    uint64_t n_h_last;
+};
+
+inline void fnv1a_mix_u64(uint64_t& h, uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        h ^= (v >> (i * 8)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+}
+
+uint64_t compute_model_sig(size_t file_size, const ModelMeta& m, bool has_mtp) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    fnv1a_mix_u64(h, static_cast<uint64_t>(file_size));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(m.n_layer));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(m.n_embd));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(m.n_head_kv));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(m.head_dim));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(m.ssm_dt_rank));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(m.ssm_state_size));
+    fnv1a_mix_u64(h, static_cast<uint64_t>(m.ssm_conv_kernel));
+    fnv1a_mix_u64(h, has_mtp ? 1ULL : 0ULL);
+    return h;
+}
+
 } // namespace
 
 Engine::~Engine() {
@@ -40,6 +79,10 @@ Engine::~Engine() {
 }
 
 void Engine::release() {
+    if (verify_m2_graph_exec_) {
+        (void)hipGraphExecDestroy(verify_m2_graph_exec_);
+        verify_m2_graph_exec_ = nullptr;
+    }
     if (decode_graph_exec_) {
         (void)hipGraphExecDestroy(decode_graph_exec_);
         decode_graph_exec_ = nullptr;
@@ -107,7 +150,9 @@ void Engine::release() {
 
     layers_.clear();
     h_logits_.clear();
+    token_history_.clear();
     pos_ = 0;
+    model_sig_ = 0;
 }
 
 const float* Engine::signs_dev(int32_t width) const noexcept {
@@ -127,6 +172,7 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
     max_ctx_       = std::max<int32_t>(1, cfg.max_ctx);
     prefill_chunk_ = std::max<int32_t>(1, cfg.prefill_chunk);
     use_graph_     = cfg.use_graph;
+    enable_ngram_  = cfg.enable_ngram;
     mtp_max_draft_ = std::clamp<int32_t>(cfg.mtp_max_draft, 1, 3);
     verbose_       = cfg.verbose;
     pos_           = 0;
@@ -251,6 +297,7 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
         if (!ok) return false;
         has_mtp_ = true;
     }
+    model_sig_ = compute_model_sig(gguf.file_size(), meta_, has_mtp_);
 
     // Compute total trunk (+ optional MTP) weight bytes
     total_weight_bytes_ = 0;
@@ -442,16 +489,47 @@ bool Engine::init(const GgufFile& gguf, const EngineConfig& cfg, std::string* er
         }
     }
 
+    if (use_graph_ && has_mtp_) {
+        (void)hipStreamSynchronize(stream_);
+        hipGraph_t vgraph = nullptr;
+        hipError_t vcap = hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal);
+        if (vcap == hipSuccess) {
+            emit_verify_batch_kernels(2);
+            vcap = hipStreamEndCapture(stream_, &vgraph);
+        }
+        if (vcap == hipSuccess && vgraph != nullptr) {
+            hipError_t vinst = hipGraphInstantiate(&verify_m2_graph_exec_, vgraph, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(vgraph);
+            if (vinst != hipSuccess) {
+                verify_m2_graph_exec_ = nullptr;
+                if (verbose_) {
+                    std::fprintf(stderr, "[engine] verify_m2 hipGraphInstantiate failed (%s), using eager verify\n",
+                                 hipGetErrorString(vinst));
+                }
+            } else if (verbose_) {
+                std::fprintf(stderr, "[engine] static HIP Graph (M=2 MTP verify) pre-captured & instantiated\n");
+            }
+        } else {
+            if (vgraph) (void)hipGraphDestroy(vgraph);
+            if (verbose_) {
+                std::fprintf(stderr, "[engine] verify_m2 hipStreamBeginCapture failed (%s), using eager verify\n",
+                             hipGetErrorString(vcap));
+            }
+        }
+    }
+
     if (cfg.verbose) {
         const double state_mib = static_cast<double>(2 * kv_total_bytes + ssm_total_bytes + conv_total_bytes) / (1024.0 * 1024.0);
-        std::fprintf(stderr, "[engine] ready: %u layers (%d GDN + %d FullAttn), ctx=%d, states=%.1f MiB, graph=%d\n",
-                     meta_.n_layer, n_gdn_layers_, n_fa_layers_, max_ctx_, state_mib, decode_graph_exec_ ? 1 : 0);
+        std::fprintf(stderr, "[engine] ready: %u layers (%d GDN + %d FullAttn), ctx=%d, states=%.1f MiB, graph=%d, verify_graph=%d\n",
+                     meta_.n_layer, n_gdn_layers_, n_fa_layers_, max_ctx_, state_mib,
+                     decode_graph_exec_ ? 1 : 0, verify_m2_graph_exec_ ? 1 : 0);
     }
     return true;
 }
 
 void Engine::reset_state() {
     pos_ = 0;
+    token_history_.clear();
     const size_t ssm_layer_elems  = static_cast<size_t>(meta_.ssm_dt_rank) * meta_.ssm_state_size * meta_.ssm_state_size;
     const size_t ssm_total_bytes  = static_cast<size_t>(n_gdn_layers_) * ssm_layer_elems * sizeof(float);
     const size_t conv_layer_elems = static_cast<size_t>(meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
@@ -518,6 +596,7 @@ bool Engine::restore_snapshot(const StateSnapshot& snap) {
     const size_t conv_elems = static_cast<size_t>(n_gdn_layers_) * (meta_.ssm_conv_kernel - 1) * meta_.ssm_conv_dim();
 
     if (snap.k_cache.size() != static_cast<size_t>(n_fa_layers_) * layer_active ||
+        snap.v_cache.size() != static_cast<size_t>(n_fa_layers_) * layer_active ||
         snap.ssm_state.size() != ssm_elems || snap.conv_state.size() != conv_elems) {
         return false;
     }
@@ -532,15 +611,129 @@ bool Engine::restore_snapshot(const StateSnapshot& snap) {
     }
     if (hipMemcpy(d_ssm_state_,  snap.ssm_state.data(),  ssm_elems  * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
     if (hipMemcpy(d_conv_state_, snap.conv_state.data(), conv_elems * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
-    if (has_mtp_ && snap.mtp_k_cache.size() == layer_active && snap.h_last.size() == meta_.n_embd) {
+    if (has_mtp_ && snap.mtp_k_cache.size() == layer_active &&
+        snap.mtp_v_cache.size() == layer_active && snap.h_last.size() == meta_.n_embd) {
         if (hipMemcpy(d_mtp_k_cache_, snap.mtp_k_cache.data(), layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
         if (hipMemcpy(d_mtp_v_cache_, snap.mtp_v_cache.data(), layer_active * sizeof(uint16_t), hipMemcpyHostToDevice) != hipSuccess) return false;
         if (hipMemcpy(d_h_last_, snap.h_last.data(), meta_.n_embd * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) return false;
     }
 
     pos_ = snap.pos;
+    if (snap.tokens.size() == static_cast<size_t>(snap.pos)) {
+        token_history_ = snap.tokens;
+    } else {
+        token_history_.clear();
+    }
     if (d_pos_) launch_set_pos(d_pos_, pos_, stream_);
     (void)hipStreamSynchronize(stream_);
+    return true;
+}
+
+bool Engine::save_snapshot_file(const StateSnapshot& snap, const std::string& path, uint64_t model_sig) {
+    if (snap.pos <= 0 || snap.tokens.size() != static_cast<size_t>(snap.pos)) return false;
+
+    SnapFileHeader hdr{};
+    std::memcpy(hdr.magic, kSnapMagic, sizeof(hdr.magic));
+    hdr.model_sig     = model_sig;
+    hdr.pos           = snap.pos;
+    hdr.has_mtp       = (!snap.mtp_k_cache.empty() && !snap.mtp_v_cache.empty() && !snap.h_last.empty()) ? 1U : 0U;
+    hdr.n_tokens      = snap.tokens.size();
+    hdr.n_k_cache     = snap.k_cache.size();
+    hdr.n_v_cache     = snap.v_cache.size();
+    hdr.n_ssm_state   = snap.ssm_state.size();
+    hdr.n_conv_state  = snap.conv_state.size();
+    hdr.n_mtp_k_cache = hdr.has_mtp ? snap.mtp_k_cache.size() : 0;
+    hdr.n_mtp_v_cache = hdr.has_mtp ? snap.mtp_v_cache.size() : 0;
+    hdr.n_h_last      = hdr.has_mtp ? snap.h_last.size() : 0;
+
+    const std::string tmp_path = path + ".tmp." + std::to_string(::getpid());
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+
+        auto write_vec = [&](const auto& vec, uint64_t count) -> bool {
+            if (count == 0) return true;
+            ofs.write(reinterpret_cast<const char*>(vec.data()),
+                      static_cast<std::streamsize>(count * sizeof(vec[0])));
+            return ofs.good();
+        };
+
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        bool ok = ofs.good()
+               && write_vec(snap.tokens, hdr.n_tokens)
+               && write_vec(snap.k_cache, hdr.n_k_cache)
+               && write_vec(snap.v_cache, hdr.n_v_cache)
+               && write_vec(snap.ssm_state, hdr.n_ssm_state)
+               && write_vec(snap.conv_state, hdr.n_conv_state)
+               && write_vec(snap.mtp_k_cache, hdr.n_mtp_k_cache)
+               && write_vec(snap.mtp_v_cache, hdr.n_mtp_v_cache)
+               && write_vec(snap.h_last, hdr.n_h_last);
+        ofs.flush();
+        if (!ok || !ofs.good()) {
+            ofs.close();
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+    }
+
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool Engine::load_snapshot_file(StateSnapshot& snap, const std::string& path, uint64_t model_sig) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+
+    const std::streamoff file_len = ifs.tellg();
+    if (file_len < static_cast<std::streamoff>(sizeof(SnapFileHeader))) return false;
+    ifs.seekg(0, std::ios::beg);
+
+    SnapFileHeader hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!ifs.good()) return false;
+
+    if (std::memcmp(hdr.magic, kSnapMagic, sizeof(kSnapMagic)) != 0) return false;
+    if (hdr.model_sig != model_sig) return false;
+    if (hdr.pos <= 0 || hdr.n_tokens != static_cast<uint64_t>(hdr.pos)) return false;
+
+    const uint64_t expected_bytes =
+        sizeof(SnapFileHeader) +
+        hdr.n_tokens      * sizeof(int32_t)  +
+        hdr.n_k_cache     * sizeof(uint16_t) +
+        hdr.n_v_cache     * sizeof(uint16_t) +
+        hdr.n_ssm_state   * sizeof(float)    +
+        hdr.n_conv_state  * sizeof(float)    +
+        hdr.n_mtp_k_cache * sizeof(uint16_t) +
+        hdr.n_mtp_v_cache * sizeof(uint16_t) +
+        hdr.n_h_last      * sizeof(float);
+    if (static_cast<uint64_t>(file_len) != expected_bytes) return false;
+
+    StateSnapshot tmp;
+    tmp.pos = hdr.pos;
+
+    auto read_vec = [&](auto& vec, uint64_t count) -> bool {
+        vec.resize(static_cast<size_t>(count));
+        if (count == 0) return true;
+        ifs.read(reinterpret_cast<char*>(vec.data()),
+                 static_cast<std::streamsize>(count * sizeof(vec[0])));
+        return ifs.good();
+    };
+
+    if (!read_vec(tmp.tokens,      hdr.n_tokens)      ||
+        !read_vec(tmp.k_cache,     hdr.n_k_cache)     ||
+        !read_vec(tmp.v_cache,     hdr.n_v_cache)     ||
+        !read_vec(tmp.ssm_state,   hdr.n_ssm_state)   ||
+        !read_vec(tmp.conv_state,  hdr.n_conv_state)  ||
+        !read_vec(tmp.mtp_k_cache, hdr.n_mtp_k_cache) ||
+        !read_vec(tmp.mtp_v_cache, hdr.n_mtp_v_cache) ||
+        !read_vec(tmp.h_last,      hdr.n_h_last)) {
+        return false;
+    }
+
+    snap = std::move(tmp);
     return true;
 }
 
@@ -722,12 +915,14 @@ bool Engine::forward_decode_one(int32_t token_id, std::string* err) {
             return false;
         }
         pos_ += 1;
+        token_history_.push_back(token_id);
         return true;
     }
 
     // Eager fallback (either --no-graph or graph capture unavailable)
     emit_decode_step_kernels();
     pos_ += 1;
+    token_history_.push_back(token_id);
     return check_hip(hipGetLastError(), "forward_decode_one kernel launch", err);
 }
 
@@ -882,6 +1077,7 @@ bool Engine::forward_chunk(const int32_t* token_ids, int32_t M, bool compute_log
 
     const int32_t base_pos = pos_;
     pos_ += M;
+    token_history_.insert(token_history_.end(), token_ids, token_ids + M);
     // Keep device pos counter synced for subsequent static HIP Graph decode steps
     launch_set_pos(d_pos_, pos_, stream_);
 
@@ -1089,7 +1285,7 @@ int32_t Engine::mtp_draft_one(int32_t tok_id, const float* d_h_in, float* d_h_ou
     return draft_tok;
 }
 
-bool Engine::forward_verify_batch(const int32_t* token_ids, int32_t M, std::string* err) {
+void Engine::emit_verify_batch_kernels(int32_t M) {
     const int n_embd     = static_cast<int>(meta_.n_embd);
     const int n_ff       = static_cast<int>(meta_.n_ff);
     const int n_vocab    = static_cast<int>(meta_.n_vocab);
@@ -1119,19 +1315,11 @@ bool Engine::forward_verify_batch(const int32_t* token_ids, int32_t M, std::stri
     const size_t ssm_layer_stride  = static_cast<size_t>(nv) * hd * hd;
     const size_t conv_layer_stride = static_cast<size_t>(conv_k - 1) * conv_dim;
 
-    if (!check_hip(hipMemcpyAsync(d_tokens_, token_ids, static_cast<size_t>(M) * sizeof(int32_t),
-                                  hipMemcpyHostToDevice, stream_),
-                   "hipMemcpyAsync(verify_tokens)", err)) {
-        return false;
-    }
-
-    // 0. Embedding lookup + inverse Prism Hadamard
+    // 0. Embedding lookup (reads d_tokens_[0..M-1]) + inverse Prism Hadamard
     launch_ptq1_get_rows(w_tok_embd_, d_tokens_, d_x_, M, n_embd, stream_);
     if (tok_embd_hadamard_inv_) {
         launch_hadamard_inverse(d_x_, s_embd, d_x_, M, n_embd, h_blk, stream_);
     }
-
-    const int base_pos = pos_;
 
     // 1. 64 Transformer layers reading PTQ1_0 weights ONCE for all M tokens!
     for (uint32_t il = 0; il < meta_.n_layer; ++il) {
@@ -1156,12 +1344,12 @@ bool Engine::forward_verify_batch(const int32_t* token_ids, int32_t M, std::stri
             uint16_t* k_cache = d_k_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
             uint16_t* v_cache = d_v_cache_ + static_cast<size_t>(L.fa_idx) * kv_layer_stride;
 
-            launch_q_gate_split_norm_rope(d_qgate, L.attn_q_norm, d_q, d_gate,
-                                          M, n_head, head_dim, rope_dim, base_pos, theta, eps, stream_);
-            launch_k_norm_rope_kv_write(d_k, d_v, L.attn_k_norm, k_cache, v_cache,
-                                        M, n_head_kv, head_dim, rope_dim, base_pos, theta, eps, stream_);
-            launch_gqa_attention_gated(d_q, d_gate, k_cache, v_cache, d_attn_out,
-                                       M, base_pos, n_head, n_head_kv, head_dim, attn_scale, stream_);
+            launch_q_gate_split_norm_rope_dpos(d_qgate, L.attn_q_norm, d_q, d_gate,
+                                               M, n_head, head_dim, rope_dim, d_pos_, theta, eps, stream_);
+            launch_k_norm_rope_kv_write_dpos(d_k, d_v, L.attn_k_norm, k_cache, v_cache,
+                                             M, n_head_kv, head_dim, rope_dim, d_pos_, theta, eps, stream_);
+            launch_gqa_attention_gated_dpos(d_q, d_gate, k_cache, v_cache, d_attn_out,
+                                            M, d_pos_, n_head, n_head_kv, head_dim, attn_scale, stream_);
 
             launch_hadamard_q8_batch(d_attn_out, L.attn_output_hadamard ? s_inner : nullptr,
                                      d_q8_act_, M, q_dim, stream_);
@@ -1188,27 +1376,21 @@ bool Engine::forward_verify_batch(const int32_t* token_ids, int32_t M, std::stri
             float* conv_state = d_conv_state_ + conv_off;
             float* ssm_state  = d_ssm_state_  + ssm_off;
 
-            // Step token-by-token so we can checkpoint GDN+Conv state after steps 0..M-2 for exact rollback
-            for (int j = 0; j < M; ++j) {
-                launch_ssm_conv1d_silu(d_qkv_in + static_cast<size_t>(j) * conv_dim,
-                                       L.ssm_conv1d, conv_state,
-                                       d_qkv_conv + static_cast<size_t>(j) * conv_dim,
-                                       1, conv_dim, conv_k, stream_);
-                launch_gated_delta_net(d_qkv_conv + static_cast<size_t>(j) * conv_dim,
-                                       d_z        + static_cast<size_t>(j) * ssm_inner,
-                                       d_alpha    + static_cast<size_t>(j) * nv,
-                                       d_beta     + static_cast<size_t>(j) * nv,
-                                       L.ssm_dt_bias, L.ssm_a, L.ssm_norm,
-                                       ssm_state,
-                                       d_attn_out + static_cast<size_t>(j) * ssm_inner,
-                                       1, hd, nk, nv, eps, stream_);
-                if (j < M - 1 && j < mtp_max_draft_) {
-                    (void)hipMemcpyAsync(d_ssm_ckpt_[j] + ssm_off, ssm_state,
-                                         ssm_layer_stride * sizeof(float), hipMemcpyDeviceToDevice, stream_);
-                    (void)hipMemcpyAsync(d_conv_ckpt_[j] + conv_off, conv_state,
-                                         conv_layer_stride * sizeof(float), hipMemcpyDeviceToDevice, stream_);
-                }
-            }
+            // Fused single-launch Conv1D + GDN verify writing checkpoints directly (0 hipMemcpyAsync!)
+            float* conv_ckpt0 = (M >= 2 && d_conv_ckpt_[0]) ? (d_conv_ckpt_[0] + conv_off) : nullptr;
+            float* conv_ckpt1 = (M >= 3 && d_conv_ckpt_[1]) ? (d_conv_ckpt_[1] + conv_off) : nullptr;
+            float* conv_ckpt2 = (M >= 4 && d_conv_ckpt_[2]) ? (d_conv_ckpt_[2] + conv_off) : nullptr;
+            float* ssm_ckpt0  = (M >= 2 && d_ssm_ckpt_[0])  ? (d_ssm_ckpt_[0]  + ssm_off)  : nullptr;
+            float* ssm_ckpt1  = (M >= 3 && d_ssm_ckpt_[1])  ? (d_ssm_ckpt_[1]  + ssm_off)  : nullptr;
+            float* ssm_ckpt2  = (M >= 4 && d_ssm_ckpt_[2])  ? (d_ssm_ckpt_[2]  + ssm_off)  : nullptr;
+
+            launch_ssm_conv1d_silu_verify(d_qkv_in, L.ssm_conv1d, conv_state,
+                                          conv_ckpt0, conv_ckpt1, conv_ckpt2,
+                                          d_qkv_conv, M, conv_dim, conv_k, stream_);
+            launch_gated_delta_net_verify(d_qkv_conv, d_z, d_alpha, d_beta,
+                                          L.ssm_dt_bias, L.ssm_a, L.ssm_norm,
+                                          ssm_state, ssm_ckpt0, ssm_ckpt1, ssm_ckpt2,
+                                          d_attn_out, M, hd, nk, nv, eps, stream_);
 
             if (L.ssm_out_gdn_grouped) {
                 launch_hadamard_gdn_grouped_q8_batch(d_attn_out, s_inner, d_q8_act_, M, hd, nk, rep, stream_);
@@ -1236,8 +1418,42 @@ bool Engine::forward_verify_batch(const int32_t* token_ids, int32_t M, std::stri
     for (int j = 0; j < M; ++j) {
         launch_argmax(d_logits_ + static_cast<size_t>(j) * n_vocab, d_argmax_ + j, n_vocab, stream_);
     }
+}
 
+bool Engine::forward_verify_batch(const int32_t* token_ids, int32_t M, std::string* err) {
+    if (!check_hip(hipMemcpyAsync(d_tokens_, token_ids, static_cast<size_t>(M) * sizeof(int32_t),
+                                  hipMemcpyHostToDevice, stream_),
+                   "hipMemcpyAsync(verify_tokens)", err)) {
+        return false;
+    }
+
+    if (M == 2 && use_graph_ && verify_m2_graph_exec_) {
+        return check_hip(hipGraphLaunch(verify_m2_graph_exec_, stream_), "hipGraphLaunch(verify_m2)", err);
+    }
+
+    emit_verify_batch_kernels(M);
     return check_hip(hipGetLastError(), "forward_verify_batch", err);
+}
+
+bool Engine::try_ngram_draft(int32_t last_tok, int32_t& out_draft) const {
+    const size_t n = token_history_.size();
+    if (n < 4) return false;
+    const int32_t g0 = token_history_[n - 3];
+    const int32_t g1 = token_history_[n - 2];
+    const int32_t g2 = token_history_[n - 1];
+    const int32_t g3 = last_tok;
+    const size_t min_i = (n > 4096 + 4) ? (n - 4096 - 4) : 0;
+    for (size_t i = n - 4; ; --i) {
+        if (token_history_[i]     == g0 &&
+            token_history_[i + 1] == g1 &&
+            token_history_[i + 2] == g2 &&
+            token_history_[i + 3] == g3) {
+            out_draft = (i + 4 < n) ? token_history_[i + 4] : last_tok;
+            return true;
+        }
+        if (i == min_i) break;
+    }
+    return false;
 }
 
 bool Engine::mtp_step(int32_t last_tok, int32_t draft_k,
@@ -1258,18 +1474,25 @@ bool Engine::mtp_step(int32_t last_tok, int32_t draft_k,
         return true;
     }
 
-    // 1. Draft K tokens via blk.64 (chaining h_draft)
+    // 1. Draft K tokens: fast 0.01ms 4-gram suffix lookup for K=1, else blk.64 MTP draft
     int32_t verify_toks[4];
     verify_toks[0] = last_tok;
 
-    const float* cur_h = d_h_last_;
-    int32_t cur_tok    = last_tok;
-    for (int k = 0; k < K; ++k) {
-        float* next_h = (k & 1) ? d_mtp_h_b_ : d_mtp_h_a_;
-        int32_t d_tok = mtp_draft_one(cur_tok, cur_h, next_h, pos_ - 1 + k);
-        verify_toks[k + 1] = d_tok;
-        cur_h   = next_h;
-        cur_tok = d_tok;
+    int32_t ngram_tok = 0;
+    if (K == 1 && enable_ngram_ && try_ngram_draft(last_tok, ngram_tok)) {
+        verify_toks[1] = ngram_tok;
+        // Keep blk.64 KV cache 100% in sync asynchronously without running full blk.64 draft or CPU sync
+        mtp_kv_fill(&last_tok, d_h_last_, 1, pos_ - 1);
+    } else {
+        const float* cur_h = d_h_last_;
+        int32_t cur_tok    = last_tok;
+        for (int k = 0; k < K; ++k) {
+            float* next_h = (k & 1) ? d_mtp_h_b_ : d_mtp_h_a_;
+            int32_t d_tok = mtp_draft_one(cur_tok, cur_h, next_h, pos_ - 1 + k);
+            verify_toks[k + 1] = d_tok;
+            cur_h   = next_h;
+            cur_tok = d_tok;
+        }
     }
     out_drafted = K;
 
@@ -1299,8 +1522,9 @@ bool Engine::mtp_step(int32_t last_tok, int32_t draft_k,
     }
     out_accepted = accepted;
 
-    // 4. Commit exact state: advance pos_ and rollback GDN+Conv if accepted < K
+    // 4. Commit exact state: advance pos_, token_history_, and rollback GDN+Conv if accepted < K
     pos_ = base_pos + accepted + 1;
+    token_history_.insert(token_history_.end(), verify_toks, verify_toks + accepted + 1);
     launch_set_pos(d_pos_, pos_, stream_);
 
     if (accepted < K) {

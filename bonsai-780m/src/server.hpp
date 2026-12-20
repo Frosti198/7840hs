@@ -16,6 +16,7 @@ struct ServerConfig {
     int32_t        default_max_tokens = 2048;
     bool           default_thinking   = true;
     int32_t        mtp_draft          = 1;
+    std::string    cache_dir;         // empty = disk cache disabled
 };
 
 // Blocking HTTP/SSE server with embedded Nord WebUI + OpenAI-compatible API:

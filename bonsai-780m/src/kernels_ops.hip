@@ -59,11 +59,13 @@ __device__ __forceinline__ void fwht_1024_lds(float* s, int tid) {
 
 // Quantize 1024 floats in LDS s[1024] (multiplied by scale = 1/32) -> 32 Q8ActBlocks
 // using 512 threads (16 Wave32s; each wave quantizes 2 groups of 32 elements).
+// blk_stride = 1 for M=1 contiguous layout, blk_stride = M for interleaved [g * M + m] layout.
 __device__ __forceinline__ void quantize_lds_1024_to_q8(
     const float* s,
     float scale,
     Q8ActBlock* out_q8_blk,
-    int tid)
+    int tid,
+    int blk_stride = 1)
 {
     const int wid  = tid >> 5;  // 0..15
     const int lane = tid & 31;  // 0..31
@@ -95,13 +97,14 @@ __device__ __forceinline__ void quantize_lds_1024_to_q8(
             isum += __shfl_xor(isum, offset, 32);
         }
 
+        Q8ActBlock& dst = out_q8_blk[g * blk_stride];
         if ((lane & 3) == 0) {
             const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-            out_q8_blk[g].qs[lane >> 2] = static_cast<int32_t>(packed);
+            dst.qs[lane >> 2] = static_cast<int32_t>(packed);
         }
         if (lane == 0) {
-            out_q8_blk[g].d    = d;
-            out_q8_blk[g].isum = isum;
+            dst.d    = d;
+            dst.isum = isum;
         }
     }
 }
@@ -469,6 +472,46 @@ __global__ __launch_bounds__(256, 4) void k_ssm_conv1d_silu_k4(
     conv_state[static_cast<int64_t>(2) * conv_dim + c] = s2;
 }
 
+__global__ __launch_bounds__(256, 4) void k_ssm_conv1d_silu_verify_k4(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ conv_ckpt0,
+    float* __restrict__ conv_ckpt1,
+    float* __restrict__ conv_ckpt2,
+    float* __restrict__ qkv_out,
+    int M, int conv_dim)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+
+    const float4 w = *reinterpret_cast<const float4*>(conv_w + static_cast<int64_t>(c) * 4);
+    float s0 = conv_state[static_cast<int64_t>(0) * conv_dim + c];
+    float s1 = conv_state[static_cast<int64_t>(1) * conv_dim + c];
+    float s2 = conv_state[static_cast<int64_t>(2) * conv_dim + c];
+
+    for (int m = 0; m < M; ++m) {
+        const int64_t idx = static_cast<int64_t>(m) * conv_dim + c;
+        const float x = qkv_in[idx];
+        float y = __builtin_fmaf(s0, w.x, 0.0f);
+        y = __builtin_fmaf(s1, w.y, y);
+        y = __builtin_fmaf(s2, w.z, y);
+        y = __builtin_fmaf(x,  w.w, y);
+        qkv_out[idx] = y / (1.0f + expf(-y));
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+
+        float* dst = (m == M - 1) ? conv_state
+                   : ((m == 0) ? conv_ckpt0 : ((m == 1) ? conv_ckpt1 : conv_ckpt2));
+        if (dst != nullptr) {
+            dst[static_cast<int64_t>(0) * conv_dim + c] = s0;
+            dst[static_cast<int64_t>(1) * conv_dim + c] = s1;
+            dst[static_cast<int64_t>(2) * conv_dim + c] = s2;
+        }
+    }
+}
+
 // ============================================================================
 // 7. Gated DeltaNet: Fused L2-Norm + Recurrence + Gated RMSNorm
 //    - 1 block of 128 threads (hd=128) per V-head (48 blocks total)
@@ -541,6 +584,96 @@ __global__ __launch_bounds__(128, 2) void k_gated_delta_net(
         for (int k = 0; k < hd; ++k) {
             const float s_kv = __builtin_fmaf(sk[k], delta, S_head[k * hd + v] * decay);
             S_head[k * hd + v] = s_kv;
+            o_v = __builtin_fmaf(s_kv, sq[k], o_v);
+        }
+
+        // Gated RMSNorm: RMSNorm(o, ssm_norm_w, eps) * silu(z)
+        const float o_sq    = block_sum_256(o_v * o_v, s_wave);
+        const float inv_rms = rsqrtf(o_sq / static_cast<float>(hd) + eps);
+        const int64_t o_idx = static_cast<int64_t>(m) * val_dim + hv * hd + v;
+        const float z_val   = z[o_idx];
+        const float silu_z  = z_val / (1.0f + expf(-z_val));
+        out[o_idx] = o_v * inv_rms * norm_w * silu_z;
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(128, 2) void k_gated_delta_net_verify(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ z,
+    const float* __restrict__ alpha_raw,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_norm_w,
+    float* __restrict__ state,
+    float* __restrict__ ssm_ckpt0,
+    float* __restrict__ ssm_ckpt1,
+    float* __restrict__ ssm_ckpt2,
+    float* __restrict__ out,
+    int M, int hd, int num_k_heads, int num_v_heads, float eps)
+{
+    __shared__ float s_wave[4];
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+
+    const int hv = blockIdx.x;  // 0 .. num_v_heads - 1 (48)
+    const int v  = threadIdx.x; // 0 .. hd - 1 (128)
+    if (hv >= num_v_heads || v >= hd) return;
+
+    const int hk       = hv % num_k_heads;
+    const int key_dim  = num_k_heads * hd;
+    const int val_dim  = num_v_heads * hd;
+    const int conv_dim = 2 * key_dim + val_dim;
+
+    const float dt_b    = ssm_dt_bias[hv];
+    const float a_val   = ssm_a[hv];
+    const float norm_w  = ssm_norm_w[v];
+    const float q_scale = rsqrtf(static_cast<float>(hd));
+
+    const int64_t head_off = static_cast<int64_t>(hv) * hd * hd;
+    float* S_state = state + head_off;
+    float* S_c0    = ssm_ckpt0 ? (ssm_ckpt0 + head_off) : S_state;
+    float* S_c1    = ssm_ckpt1 ? (ssm_ckpt1 + head_off) : S_state;
+    float* S_c2    = ssm_ckpt2 ? (ssm_ckpt2 + head_off) : S_state;
+
+    for (int m = 0; m < M; ++m) {
+        const float* S_in = (m == 0) ? S_state : ((m == 1) ? S_c0 : ((m == 2) ? S_c1 : S_c2));
+        float* S_out      = (m == M - 1) ? S_state : ((m == 0) ? S_c0 : ((m == 1) ? S_c1 : S_c2));
+
+        const float* qkv_m = qkv_conv + static_cast<int64_t>(m) * conv_dim;
+        const float q_raw  = qkv_m[hk * hd + v];
+        const float k_raw  = qkv_m[key_dim + hk * hd + v];
+        const float v_val  = qkv_m[2 * key_dim + hv * hd + v];
+
+        // L2 norm on Q and K heads
+        const float q_sq = block_sum_256(q_raw * q_raw, s_wave);
+        const float k_sq = block_sum_256(k_raw * k_raw, s_wave);
+        sq[v] = q_raw * rsqrtf(q_sq + eps) * q_scale;
+        sk[v] = k_raw * rsqrtf(k_sq + eps);
+        __syncthreads();
+
+        // Gates: beta = sigmoid(beta_raw), g = ssm_a * softplus(alpha_raw + dt_bias)
+        const int64_t g_idx = static_cast<int64_t>(m) * num_v_heads + hv;
+        const float beta    = 1.0f / (1.0f + expf(-beta_raw[g_idx]));
+        const float a_in    = alpha_raw[g_idx] + dt_b;
+        const float sp      = (a_in > 20.0f) ? a_in : log1pf(expf(a_in));
+        const float decay   = expf(a_val * sp);
+
+        // Pass 1: kv_mem[v] = sum_k (S_in[k][v] * decay) * k[k]
+        float kv_mem = 0.0f;
+        for (int k = 0; k < hd; ++k) {
+            const float s_kv = S_in[k * hd + v] * decay;
+            kv_mem = __builtin_fmaf(s_kv, sk[k], kv_mem);
+        }
+
+        const float delta = (v_val - kv_mem) * beta;
+
+        // Pass 2: S_out[k][v] = S_in[k][v] * decay + k[k] * delta; o[v] = sum_k S_out[k][v] * q[k]
+        float o_v = 0.0f;
+        for (int k = 0; k < hd; ++k) {
+            const float s_kv = __builtin_fmaf(sk[k], delta, S_in[k * hd + v] * decay);
+            S_out[k * hd + v] = s_kv;
             o_v = __builtin_fmaf(s_kv, sq[k], o_v);
         }
 
@@ -739,7 +872,7 @@ __global__ __launch_bounds__(512, 2) void k_hadamard_gdn_grouped_q8_1024(
     quantize_lds_1024_to_q8(s, 0.03125f, q8_out + blk * 32, tid);
 }
 
-// Batch (M >= 1) fused RMSNorm -> optional norm_out -> Hadamard(1024) -> Q8ActBlock
+// Batch (M >= 1) fused RMSNorm -> optional norm_out -> Hadamard(1024) -> interleaved Q8ActBlock [g * M + m]
 __global__ __launch_bounds__(512, 2) void k_rmsnorm_hadamard_q8_batch(
     const float* __restrict__ x,
     const float* __restrict__ weight,
@@ -759,7 +892,6 @@ __global__ __launch_bounds__(512, 2) void k_rmsnorm_hadamard_q8_batch(
 
     const float* xm = x + static_cast<int64_t>(m) * D;
     float* nm       = norm_out ? (norm_out + static_cast<int64_t>(m) * D) : nullptr;
-    Q8ActBlock* qm  = q8_out + static_cast<int64_t>(m) * (D / 32);
 
     float sum_sq = 0.0f;
     for (int i = tid; i < D; i += 512) {
@@ -789,7 +921,7 @@ __global__ __launch_bounds__(512, 2) void k_rmsnorm_hadamard_q8_batch(
         s[tid + 512] = n1;
         __syncthreads();
         fwht_1024_lds(s, tid);
-        quantize_lds_1024_to_q8(s, 0.03125f, qm + blk * 32, tid);
+        quantize_lds_1024_to_q8(s, 0.03125f, q8_out + static_cast<int64_t>(blk * 32) * M + m, tid, M);
         __syncthreads();
     }
 }
@@ -815,7 +947,7 @@ __global__ __launch_bounds__(512, 2) void k_hadamard_q8_1024_batch(
     s[tid + 512] = v1;
     __syncthreads();
     fwht_1024_lds(s, tid);
-    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + static_cast<int64_t>(m) * (K / 32) + blk * 32, tid);
+    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + static_cast<int64_t>(blk * 32) * M + m, tid, M);
 }
 
 __global__ __launch_bounds__(512, 2) void k_hadamard_gdn_grouped_q8_1024_batch(
@@ -848,15 +980,15 @@ __global__ __launch_bounds__(512, 2) void k_hadamard_gdn_grouped_q8_1024_batch(
     s[tid + 512] = v1;
     __syncthreads();
     fwht_1024_lds(s, tid);
-    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + static_cast<int64_t>(m) * (K / 32) + blk * 32, tid);
+    quantize_lds_1024_to_q8(s, 0.03125f, q8_out + static_cast<int64_t>(blk * 32) * M + m, tid, M);
 }
 
-// MTP blk.64 RMSNorm -> Q8ActBlock (no Hadamard, for Q4_0 matmuls)
+// MTP blk.64 RMSNorm -> interleaved Q8ActBlock [(q8_col_offset + g) * M + m] (no Hadamard, for Q4_0 matmuls)
 __global__ __launch_bounds__(512, 2) void k_rmsnorm_q8_batch(
     const float* __restrict__ x,
     const float* __restrict__ weight,
     Q8ActBlock* __restrict__ q8_out,
-    int M, int D, int q8_row_stride, int q8_col_offset, float eps)
+    int M, int D, int q8_col_offset, float eps)
 {
     __shared__ float s_wave[16];
     __shared__ float s[1024];
@@ -867,7 +999,6 @@ __global__ __launch_bounds__(512, 2) void k_rmsnorm_q8_batch(
     const int lane = tid & 31;
 
     const float* xm = x + static_cast<int64_t>(m) * D;
-    Q8ActBlock* qm  = q8_out + static_cast<int64_t>(m) * q8_row_stride + q8_col_offset;
 
     float sum_sq = 0.0f;
     for (int i = tid; i < D; i += 512) {
@@ -892,7 +1023,7 @@ __global__ __launch_bounds__(512, 2) void k_rmsnorm_q8_batch(
         s[tid]       = xm[col0] * inv_rms * weight[col0];
         s[tid + 512] = xm[col1] * inv_rms * weight[col1];
         __syncthreads();
-        quantize_lds_1024_to_q8(s, 1.0f, qm + blk * 32, tid);
+        quantize_lds_1024_to_q8(s, 1.0f, q8_out + static_cast<int64_t>(q8_col_offset + blk * 32) * M + m, tid, M);
         __syncthreads();
     }
 }
@@ -1213,6 +1344,47 @@ void launch_gated_delta_net(
         state, out, M, hd, num_k_heads, num_v_heads, eps);
 }
 
+void launch_ssm_conv1d_silu_verify(
+    const float* qkv_in,
+    const float* conv_w,
+    float* conv_state,
+    float* conv_ckpt0,
+    float* conv_ckpt1,
+    float* conv_ckpt2,
+    float* qkv_out,
+    int M, int conv_dim,
+    int kernel_size,
+    hipStream_t stream)
+{
+    (void)kernel_size; // fixed k=4 for Qwen3.5
+    const int blocks = (conv_dim + 255) / 256;
+    k_ssm_conv1d_silu_verify_k4<<<blocks, 256, 0, stream>>>(
+        qkv_in, conv_w, conv_state, conv_ckpt0, conv_ckpt1, conv_ckpt2, qkv_out, M, conv_dim);
+}
+
+void launch_gated_delta_net_verify(
+    const float* qkv_conv,
+    const float* z,
+    const float* alpha_raw,
+    const float* beta_raw,
+    const float* ssm_dt_bias,
+    const float* ssm_a,
+    const float* ssm_norm_w,
+    float* state,
+    float* ssm_ckpt0,
+    float* ssm_ckpt1,
+    float* ssm_ckpt2,
+    float* out,
+    int M, int hd, int num_k_heads, int num_v_heads,
+    float eps,
+    hipStream_t stream)
+{
+    k_gated_delta_net_verify<<<num_v_heads, hd, 0, stream>>>(
+        qkv_conv, z, alpha_raw, beta_raw, ssm_dt_bias, ssm_a, ssm_norm_w,
+        state, ssm_ckpt0, ssm_ckpt1, ssm_ckpt2, out,
+        M, hd, num_k_heads, num_v_heads, eps);
+}
+
 void launch_argmax(
     const float* logits,
     int32_t* out_idx,
@@ -1372,9 +1544,8 @@ void launch_mtp_concat_norm_q8(
     float eps,
     hipStream_t stream)
 {
-    const int stride = (2 * D) / 32;
-    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(e, enorm_w, q8_out, M, D, stride, 0, eps);
-    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(h, hnorm_w, q8_out, M, D, stride, D / 32, eps);
+    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(e, enorm_w, q8_out, M, D, 0, eps);
+    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(h, hnorm_w, q8_out, M, D, D / 32, eps);
 }
 
 void launch_rmsnorm_q8_batch(
@@ -1385,7 +1556,7 @@ void launch_rmsnorm_q8_batch(
     float eps,
     hipStream_t stream)
 {
-    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(x, weight, q8_out, M, D, D / 32, 0, eps);
+    k_rmsnorm_q8_batch<<<M, 512, 0, stream>>>(x, weight, q8_out, M, D, 0, eps);
 }
 
 } // namespace bonsai

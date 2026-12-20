@@ -45,9 +45,12 @@ void print_usage(const char* prog) {
         "  --no-graph             Disable static HIP Graph capture on decode\n"
         "  --mtp-draft <0..3>     MTP speculative draft tokens per step (default: 1, 0=off)\n"
         "  --no-mtp               Disable MTP speculative decoding\n"
+        "  --no-ngram             Disable 4-gram lossless draft shortcut\n"
         "  --server               Run OpenAI-compatible HTTP/SSE server + WebUI\n"
         "  --host <ip>            Server bind host (default: 127.0.0.1)\n"
         "  --port <int>           Server bind port (default: 8765)\n"
+        "  --cache-dir <path>     NVMe prompt cache dir (default: $HOME/.cache/bonsai-780m)\n"
+        "  --no-disk-cache        Disable persistent NVMe system-prompt cache\n"
         "  --ignore-eos           Do not stop on EOS/EOG token\n"
         "  --show-tokens          Print generated token IDs to stderr\n"
         "  -v, --verbose          Print startup/memory diagnostics to stderr\n"
@@ -72,10 +75,16 @@ int main(int argc, char** argv) {
     bool    show_tokens = false;
     bool    verbose     = false;
     bool    use_graph   = true;
+    bool    enable_ngram = true;
     int32_t mtp_draft   = 1;
     bool    server_mode = false;
     std::string host    = "127.0.0.1";
     int     port        = 8765;
+    bool    disk_cache  = true;
+    std::string cache_dir;
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        cache_dir = std::string(home) + "/.cache/bonsai-780m";
+    }
     bonsai::WeightAllocMode alloc_mode = bonsai::WeightAllocMode::ZeroCopy;
 
     bonsai::SamplingParams sp;
@@ -126,12 +135,19 @@ int main(int argc, char** argv) {
             mtp_draft = std::max(0, std::min(3, std::atoi(need_val(arg.c_str()))));
         } else if (arg == "--no-mtp") {
             mtp_draft = 0;
+        } else if (arg == "--no-ngram") {
+            enable_ngram = false;
         } else if (arg == "--server") {
             server_mode = true;
         } else if (arg == "--host") {
             host = need_val(arg.c_str());
         } else if (arg == "--port") {
             port = std::atoi(need_val(arg.c_str()));
+        } else if (arg == "--cache-dir") {
+            cache_dir = need_val(arg.c_str());
+            disk_cache = !cache_dir.empty();
+        } else if (arg == "--no-disk-cache") {
+            disk_cache = false;
         } else if (arg == "--ignore-eos") {
             ignore_eos = true;
         } else if (arg == "--show-tokens") {
@@ -186,6 +202,7 @@ int main(int argc, char** argv) {
     cfg.alloc_mode    = alloc_mode;
     cfg.use_graph     = use_graph;
     cfg.enable_mtp    = (mtp_draft > 0);
+    cfg.enable_ngram  = enable_ngram;
     cfg.mtp_max_draft = std::max(1, mtp_draft);
     cfg.verbose       = verbose;
 
@@ -210,6 +227,7 @@ int main(int argc, char** argv) {
         scfg.default_max_tokens = max_tokens > 0 ? max_tokens : 2048;
         scfg.default_thinking   = !no_think;
         scfg.mtp_draft          = mtp_draft;
+        scfg.cache_dir          = disk_cache ? cache_dir : std::string();
         return bonsai::run_http_server(engine, tok, scfg);
     }
 

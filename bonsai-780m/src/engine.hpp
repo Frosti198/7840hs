@@ -33,6 +33,7 @@ struct EngineConfig {
     WeightAllocMode alloc_mode    = WeightAllocMode::ZeroCopy;
     bool            use_graph     = true;
     bool            enable_mtp    = true;
+    bool            enable_ngram  = true;
     int32_t         mtp_max_draft = 3; // max chained draft tokens (1..3)
     bool            verbose       = false;
 };
@@ -70,6 +71,10 @@ public:
     bool save_snapshot(StateSnapshot& snap, const std::vector<int32_t>& tokens);
     bool restore_snapshot(const StateSnapshot& snap);
 
+    // Persistent NVMe snapshot serialization (atomic write via .tmp + rename)
+    static bool save_snapshot_file(const StateSnapshot& snap, const std::string& path, uint64_t model_sig);
+    static bool load_snapshot_file(StateSnapshot& snap, const std::string& path, uint64_t model_sig);
+
     // Run forward pass for a batch of tokens starting at current position `pos_`.
     // M == 1 uses fused sdot4 + static hipGraphExec_t decode path.
     // M > 1 uses fused INT8 WMMA prefill path (chunked by prefill_chunk_).
@@ -94,6 +99,7 @@ public:
     bool using_zero_copy() const noexcept { return zero_copy_registered_; }
     bool using_graph() const noexcept { return decode_graph_exec_ != nullptr; }
     bool has_mtp() const noexcept { return has_mtp_; }
+    uint64_t model_sig() const noexcept { return model_sig_; }
     size_t weight_bytes() const noexcept { return total_weight_bytes_; }
 
 private:
@@ -143,8 +149,10 @@ private:
     bool forward_verify_batch(const int32_t* token_ids, int32_t M, std::string* err);
     int32_t mtp_draft_one(int32_t tok_id, const float* d_h_in, float* d_h_out, int32_t mtp_pos);
     void mtp_kv_fill(const int32_t* next_tokens, const float* d_h_seq, int32_t count, int32_t start_pos);
+    bool try_ngram_draft(int32_t last_tok, int32_t& out_draft) const;
     int32_t sample_from_slot(int32_t slot, const SamplingParams& params, std::mt19937_64& rng);
     void emit_decode_step_kernels();
+    void emit_verify_batch_kernels(int32_t M);
     const float* signs_dev(int32_t width) const noexcept;
 
     struct MtpWeights {
@@ -173,12 +181,15 @@ private:
     int32_t   n_gdn_layers_  = 0;
     bool      use_graph_     = true;
     bool      has_mtp_       = false;
+    bool      enable_ngram_  = true;
     int32_t   mtp_max_draft_ = 3;
     bool      verbose_       = false;
+    uint64_t  model_sig_     = 0;
     MtpWeights mtp_;
 
-    hipStream_t    stream_            = nullptr;
-    hipGraphExec_t decode_graph_exec_ = nullptr;
+    hipStream_t    stream_               = nullptr;
+    hipGraphExec_t decode_graph_exec_    = nullptr;
+    hipGraphExec_t verify_m2_graph_exec_ = nullptr;
 
     // Weight backing storage: either hipHostRegister on mmap or a single hipMalloc arena
     bool        zero_copy_registered_ = false;
@@ -229,8 +240,9 @@ private:
     int32_t*    d_tokens_     = nullptr; // [max_M]
     int32_t*    d_argmax_     = nullptr; // [1]
 
-    // Host staging for sampling
-    std::vector<float> h_logits_;
+    // Host staging for sampling & recent token history (for 4-gram lossless draft)
+    std::vector<float>   h_logits_;
+    std::vector<int32_t> token_history_;
 };
 
 } // namespace bonsai

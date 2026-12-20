@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <string_view>
@@ -37,6 +38,50 @@ void handle_sigint(int) {
 
 double elapsed_sec(Clock::time_point t0, Clock::time_point t1) {
     return std::chrono::duration<double>(t1 - t0).count();
+}
+
+uint64_t hash_tokens_fnv1a(const int32_t* toks, size_t n) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(toks);
+    const size_t nbytes = n * sizeof(int32_t);
+    for (size_t i = 0; i < nbytes; ++i) {
+        h ^= bytes[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string sys_snap_disk_path(const std::string& cache_dir, uint64_t hash) {
+    char name[48];
+    std::snprintf(name, sizeof(name), "sys_%016llx.bin", static_cast<unsigned long long>(hash));
+    return (std::filesystem::path(cache_dir) / name).string();
+}
+
+void prune_disk_cache(const std::string& cache_dir, size_t max_files) {
+    std::error_code ec;
+    if (!std::filesystem::exists(cache_dir, ec)) return;
+
+    struct Entry {
+        std::filesystem::path path;
+        std::filesystem::file_time_type mtime;
+    };
+    std::vector<Entry> files;
+    for (const auto& de : std::filesystem::directory_iterator(cache_dir, ec)) {
+        if (!de.is_regular_file(ec)) continue;
+        const std::string fn = de.path().filename().string();
+        if (fn.size() > 8 && fn.compare(0, 4, "sys_") == 0 &&
+            fn.compare(fn.size() - 4, 4, ".bin") == 0) {
+            files.push_back(Entry{de.path(), de.last_write_time(ec)});
+        }
+    }
+    if (files.size() <= max_files) return;
+
+    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) {
+        return a.mtime > b.mtime;
+    });
+    for (size_t i = max_files; i < files.size(); ++i) {
+        std::filesystem::remove(files[i].path, ec);
+    }
 }
 
 bool send_all(int fd, const char* data, size_t len) {
@@ -740,8 +785,9 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
     }
     g_listen_fd.store(sfd, std::memory_order_relaxed);
 
-    std::fprintf(stderr, "[bonsai-780m] HTTP server listening on http://%s:%d (ctx=%d, graph=%d)\n",
-                 cfg.host.c_str(), cfg.port, engine.max_ctx(), engine.using_graph() ? 1 : 0);
+    std::fprintf(stderr, "[bonsai-780m] HTTP server listening on http://%s:%d (ctx=%d, graph=%d, cache=%s)\n",
+                 cfg.host.c_str(), cfg.port, engine.max_ctx(), engine.using_graph() ? 1 : 0,
+                 cfg.cache_dir.empty() ? "off" : cfg.cache_dir.c_str());
     std::fflush(stderr);
 
     uint64_t req_counter = 0;
@@ -901,6 +947,29 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
             size_t best_long = long_ok ? last_long_snap.tokens.size() : 0;
             size_t best_sys  = sys_ok  ? sys_snap.tokens.size() : 0;
 
+            // Cold-start NVMe disk cache lookup for system prompt prefix
+            if (!cfg.cache_dir.empty() && sys_prefix_n >= 1024 &&
+                best_live < sys_prefix_n && best_long < sys_prefix_n && best_sys < sys_prefix_n) {
+                const uint64_t sys_hash = hash_tokens_fnv1a(prompt_ids.data(), sys_prefix_n);
+                const std::string snap_path = sys_snap_disk_path(cfg.cache_dir, sys_hash);
+                std::error_code ec;
+                if (std::filesystem::exists(snap_path, ec)) {
+                    const auto t_ld0 = Clock::now();
+                    Engine::StateSnapshot disk_snap;
+                    if (Engine::load_snapshot_file(disk_snap, snap_path, engine.model_sig()) &&
+                        disk_snap.tokens.size() == sys_prefix_n &&
+                        std::memcmp(disk_snap.tokens.data(), prompt_ids.data(),
+                                    sys_prefix_n * sizeof(int32_t)) == 0) {
+                        sys_snap = std::move(disk_snap);
+                        best_sys = sys_snap.tokens.size();
+                        const double ld_ms = elapsed_sec(t_ld0, Clock::now()) * 1000.0;
+                        std::fprintf(stderr, "[req #%llu] loaded sys_snap from NVMe (%zu tokens in %.1f ms)\n",
+                                     static_cast<unsigned long long>(req_counter), best_sys, ld_ms);
+                        std::fflush(stderr);
+                    }
+                }
+            }
+
             if (best_live >= best_long && best_live >= best_sys && best_live > 0) {
                 reuse_n = best_live;
             } else if (best_long >= best_sys && best_long > 0 && engine.restore_snapshot(last_long_snap)) {
@@ -955,6 +1024,19 @@ int run_http_server(Engine& engine, const Tokenizer& tok, const ServerConfig& cf
                     if (engine.save_snapshot(sys_snap, sp_toks)) {
                         std::fprintf(stderr, "[req #%llu] saved sys_snap (%zu tokens)\n",
                                      static_cast<unsigned long long>(req_counter), sys_prefix_n);
+                        if (!cfg.cache_dir.empty()) {
+                            std::error_code ec;
+                            std::filesystem::create_directories(cfg.cache_dir, ec);
+                            const uint64_t sys_hash = hash_tokens_fnv1a(sp_toks.data(), sp_toks.size());
+                            const std::string snap_path = sys_snap_disk_path(cfg.cache_dir, sys_hash);
+                            const auto t_sv0 = Clock::now();
+                            if (Engine::save_snapshot_file(sys_snap, snap_path, engine.model_sig())) {
+                                prune_disk_cache(cfg.cache_dir, 2);
+                                const double sv_ms = elapsed_sec(t_sv0, Clock::now()) * 1000.0;
+                                std::fprintf(stderr, "[req #%llu] flushed sys_snap to NVMe (%s, %.1f ms)\n",
+                                             static_cast<unsigned long long>(req_counter), snap_path.c_str(), sv_ms);
+                            }
+                        }
                         std::fflush(stderr);
                     }
                     saved_sys_snap = true;

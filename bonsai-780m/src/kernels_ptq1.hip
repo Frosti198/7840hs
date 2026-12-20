@@ -844,13 +844,13 @@ __global__ __launch_bounds__(128, 4) void k_quantize_q8_act(
 
 // ============================================================================
 // 10. Pass 3 (MTP): Multi-token (M = 2..4) sdot4 PTQ1_0 GEMV
-//     Reads each 28-byte block_ptq1_0 ONCE and dots against M Q8ActBlock columns!
+//     Reads each 28-byte block_ptq1_0 ONCE and dots against M interleaved
+//     Q8ActBlock columns (xb_base[sub * M + m] -> m=0,1 share L1 cache line!)
 // ============================================================================
 template <int M>
 __device__ __forceinline__ void ptq1_sdot4_block_multi(
     const block_ptq1_0* __restrict__ bq,
-    const Q8ActBlock* __restrict__ X_q8,
-    int kb, int q8_stride,
+    const Q8ActBlock* __restrict__ xb_base,
     float (&total)[M])
 {
     const uint32_t* p = reinterpret_cast<const uint32_t*>(bq);
@@ -861,10 +861,12 @@ __device__ __forceinline__ void ptq1_sdot4_block_multi(
     for (int m = 0; m < M; ++m) { acc[m] = 0.0f; sumi[m] = 0; }
 
     auto fold = [&](int sub) {
+        const Q8ActBlock* xsub = xb_base + sub * M;
         #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const Q8ActBlock& xb = X_q8[m * q8_stride + kb * 4 + sub];
-            acc[m] = __builtin_fmaf(xb.d, static_cast<float>(sumi[m] - xb.isum), acc[m]);
+            const float   dx = xsub[m].d;
+            const int32_t is = xsub[m].isum;
+            acc[m] = __builtin_fmaf(dx, static_cast<float>(sumi[m] - is), acc[m]);
             sumi[m] = 0;
         }
     };
@@ -878,15 +880,15 @@ __device__ __forceinline__ void ptq1_sdot4_block_multi(
     for (int t = 0; t < 5; ++t) {
         const int sub = t >> 1;
         const int off = (t & 1) * 4;
-        const uint32_t q0 = ptq1_trit_step_u8x4(vlo[0], vhi[0]);
-        const uint32_t q1 = ptq1_trit_step_u8x4(vlo[1], vhi[1]);
-        const uint32_t q2 = ptq1_trit_step_u8x4(vlo[2], vhi[2]);
-        const uint32_t q3 = ptq1_trit_step_u8x4(vlo[3], vhi[3]);
+        const Q8ActBlock* xsub = xb_base + sub * M;
+        const int32_t q0 = ptq1_trit_step_u8x4(vlo[0], vhi[0]);
+        const int32_t q1 = ptq1_trit_step_u8x4(vlo[1], vhi[1]);
+        const int32_t q2 = ptq1_trit_step_u8x4(vlo[2], vhi[2]);
+        const int32_t q3 = ptq1_trit_step_u8x4(vlo[3], vhi[3]);
         #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const Q8ActBlock& xb = X_q8[m * q8_stride + kb * 4 + sub];
-            const int2 xlo = *reinterpret_cast<const int2*>(&xb.qs[off + 0]);
-            const int2 xhi = *reinterpret_cast<const int2*>(&xb.qs[off + 2]);
+            const int2 xlo = *reinterpret_cast<const int2*>(&xsub[m].qs[off + 0]);
+            const int2 xhi = *reinterpret_cast<const int2*>(&xsub[m].qs[off + 2]);
             sumi[m] = rdna3_dp4a_us(q0, xlo.x, sumi[m]);
             sumi[m] = rdna3_dp4a_us(q1, xlo.y, sumi[m]);
             sumi[m] = rdna3_dp4a_us(q2, xhi.x, sumi[m]);
@@ -901,15 +903,14 @@ __device__ __forceinline__ void ptq1_sdot4_block_multi(
     ptq1_split_lanes(p[5], vlo[1], vhi[1]);
     #pragma unroll
     for (int t = 0; t < 5; ++t) {
-        const int elem = 80 + t * 8;
-        const int sub  = elem >> 5;
-        const int off  = (elem & 31) >> 2;
-        const uint32_t q0 = ptq1_trit_step_u8x4(vlo[0], vhi[0]);
-        const uint32_t q1 = ptq1_trit_step_u8x4(vlo[1], vhi[1]);
+        const int sub = (t < 2) ? 2 : 3;
+        const int off = (t < 2) ? (4 + t * 2) : ((t - 2) * 2);
+        const Q8ActBlock* xsub = xb_base + sub * M;
+        const int32_t q0 = ptq1_trit_step_u8x4(vlo[0], vhi[0]);
+        const int32_t q1 = ptq1_trit_step_u8x4(vlo[1], vhi[1]);
         #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const Q8ActBlock& xb = X_q8[m * q8_stride + kb * 4 + sub];
-            const int2 x2 = *reinterpret_cast<const int2*>(&xb.qs[off]);
+            const int2 x2 = *reinterpret_cast<const int2*>(&xsub[m].qs[off]);
             sumi[m] = rdna3_dp4a_us(q0, x2.x, sumi[m]);
             sumi[m] = rdna3_dp4a_us(q1, x2.y, sumi[m]);
         }
@@ -918,23 +919,19 @@ __device__ __forceinline__ void ptq1_sdot4_block_multi(
 
     // Part 3: qh[0..1] -> 2 bytes x 4 steps -> elements 120..127 (sub=3, qs[6..7])
     const uint32_t w6 = p[6];
-    uint32_t vqh = (w6 & 0x000000FFu) | ((w6 & 0x0000FF00u) << 8);
-    uint32_t qh0 = 0, qh1 = 0;
-    #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        const uint32_t w = vqh * 3u;
-        vqh = w & 0x00FF00FFu;
-        const uint32_t d0 = (w >> 8) & 0xFFu;
-        const uint32_t d1 = (w >> 24) & 0xFFu;
-        if (t < 2) qh0 |= (d0 << (t * 16)) | (d1 << (t * 16 + 8));
-        else       qh1 |= (d0 << ((t - 2) * 16)) | (d1 << ((t - 2) * 16 + 8));
-    }
+    const Q8ActBlock* xsub3 = xb_base + 3 * M;
+    uint32_t v = (w6 & 0x000000FFu) | ((w6 & 0x0000FF00u) << 8);
+    uint32_t s0 = v * 3u; v = s0 & 0x00FF00FFu;
+    uint32_t s1 = v * 3u; v = s1 & 0x00FF00FFu;
+    const int32_t qh0 = static_cast<int32_t>(__builtin_amdgcn_perm(s1, s0, 0x07050301u));
+    uint32_t s2 = v * 3u; v = s2 & 0x00FF00FFu;
+    uint32_t s3 = v * 3u;
+    const int32_t qh1 = static_cast<int32_t>(__builtin_amdgcn_perm(s3, s2, 0x07050301u));
     #pragma unroll
     for (int m = 0; m < M; ++m) {
-        const Q8ActBlock& xb = X_q8[m * q8_stride + kb * 4 + 3];
-        const int2 x2 = *reinterpret_cast<const int2*>(&xb.qs[6]);
-        sumi[m] = rdna3_dp4a_us(qh0, x2.x, sumi[m]);
-        sumi[m] = rdna3_dp4a_us(qh1, x2.y, sumi[m]);
+        const int2 xh = *reinterpret_cast<const int2*>(&xsub3[m].qs[6]);
+        sumi[m] = rdna3_dp4a_us(qh0, xh.x, sumi[m]);
+        sumi[m] = rdna3_dp4a_us(qh1, xh.y, sumi[m]);
     }
     fold(3);
 
@@ -946,7 +943,7 @@ __device__ __forceinline__ void ptq1_sdot4_block_multi(
 }
 
 template <int M>
-__global__ __launch_bounds__(128, 4) void k_ptq1_gemv_sdot4_multi(
+__global__ __launch_bounds__(128, (M == 2) ? 16 : 12) void k_ptq1_gemv_sdot4_multi(
     const block_ptq1_0* __restrict__ W,
     const Q8ActBlock* __restrict__ X_q8,
     float* __restrict__ Y,
@@ -959,8 +956,7 @@ __global__ __launch_bounds__(128, 4) void k_ptq1_gemv_sdot4_multi(
     const int row      = blockIdx.x * 16 + sg;
     if (row >= N) return;
 
-    const int nblk      = K / QK_PTQ1_0;
-    const int q8_stride = K / 32;
+    const int nblk = K / QK_PTQ1_0;
     const block_ptq1_0* w_row = W + static_cast<int64_t>(row) * nblk;
 
     float total[M];
@@ -968,7 +964,7 @@ __global__ __launch_bounds__(128, 4) void k_ptq1_gemv_sdot4_multi(
     for (int m = 0; m < M; ++m) total[m] = 0.0f;
 
     for (int kb = sub_lane; kb < nblk; kb += 8) {
-        ptq1_sdot4_block_multi<M>(w_row + kb, X_q8, kb, q8_stride, total);
+        ptq1_sdot4_block_multi<M>(w_row + kb, X_q8 + kb * (4 * M), total);
     }
 
     #pragma unroll
@@ -987,7 +983,7 @@ __global__ __launch_bounds__(128, 4) void k_ptq1_gemv_sdot4_multi(
 }
 
 template <int M>
-__global__ __launch_bounds__(128, 4) void k_ptq1_gemv_gate_up_swiglu_sdot4_multi(
+__global__ __launch_bounds__(128, (M == 2) ? 16 : 12) void k_ptq1_gemv_gate_up_swiglu_sdot4_multi(
     const block_ptq1_0* __restrict__ W_gate,
     const block_ptq1_0* __restrict__ W_up,
     const Q8ActBlock* __restrict__ X_q8,
@@ -1000,8 +996,7 @@ __global__ __launch_bounds__(128, 4) void k_ptq1_gemv_gate_up_swiglu_sdot4_multi
     const int row      = blockIdx.x * 16 + sg;
     if (row >= N) return;
 
-    const int nblk      = K / QK_PTQ1_0;
-    const int q8_stride = K / 32;
+    const int nblk = K / QK_PTQ1_0;
     const block_ptq1_0* wg_row = W_gate + static_cast<int64_t>(row) * nblk;
     const block_ptq1_0* wu_row = W_up   + static_cast<int64_t>(row) * nblk;
 
@@ -1009,8 +1004,9 @@ __global__ __launch_bounds__(128, 4) void k_ptq1_gemv_gate_up_swiglu_sdot4_multi
     float g_acc[M];
     #pragma unroll
     for (int m = 0; m < M; ++m) g_acc[m] = 0.0f;
+    #pragma unroll 1
     for (int kb = sub_lane; kb < nblk; kb += 8) {
-        ptq1_sdot4_block_multi<M>(wg_row + kb, X_q8, kb, q8_stride, g_acc);
+        ptq1_sdot4_block_multi<M>(wg_row + kb, X_q8 + kb * (4 * M), g_acc);
     }
     #pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) {
@@ -1021,8 +1017,9 @@ __global__ __launch_bounds__(128, 4) void k_ptq1_gemv_gate_up_swiglu_sdot4_multi
     float u_acc[M];
     #pragma unroll
     for (int m = 0; m < M; ++m) u_acc[m] = 0.0f;
+    #pragma unroll 1
     for (int kb = sub_lane; kb < nblk; kb += 8) {
-        ptq1_sdot4_block_multi<M>(wu_row + kb, X_q8, kb, q8_stride, u_acc);
+        ptq1_sdot4_block_multi<M>(wu_row + kb, X_q8 + kb * (4 * M), u_acc);
     }
     #pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) {
@@ -1043,12 +1040,12 @@ __global__ __launch_bounds__(128, 4) void k_ptq1_gemv_gate_up_swiglu_sdot4_multi
 // ============================================================================
 // 11. Pass 3 (MTP): Q4_0 sdot4 GEMV (M = 1..4) for blk.64 draft layer
 //     sum((nibble - 8) * q) = sdot4(nibble, q) - 8 * isum  (exact in int32!)
+//     Reads interleaved Q8ActBlock xb_base[m] = X_q8[kb * M + m]
 // ============================================================================
 template <int M>
 __device__ __forceinline__ void q4_0_sdot4_block_multi(
     const block_q4_0* __restrict__ bq,
-    const Q8ActBlock* __restrict__ X_q8,
-    int kb, int q8_stride,
+    const Q8ActBlock* __restrict__ xb_base,
     float (&total)[M])
 {
     const float dw = fp16_bits_to_f32(bq->d);
@@ -1070,7 +1067,7 @@ __device__ __forceinline__ void q4_0_sdot4_block_multi(
 
     #pragma unroll
     for (int m = 0; m < M; ++m) {
-        const Q8ActBlock& xb = X_q8[m * q8_stride + kb];
+        const Q8ActBlock& xb = xb_base[m];
         int32_t sumi = 0;
         sumi = rdna3_dp4a_us(lo0, xb.qs[0], sumi);
         sumi = rdna3_dp4a_us(lo1, xb.qs[1], sumi);
@@ -1106,7 +1103,7 @@ __global__ __launch_bounds__(128, 4) void k_q4_0_gemv_sdot4(
     for (int m = 0; m < M; ++m) total[m] = 0.0f;
 
     for (int kb = sub_lane; kb < nblk; kb += 8) {
-        q4_0_sdot4_block_multi<M>(w_row + kb, X_q8, kb, nblk, total);
+        q4_0_sdot4_block_multi<M>(w_row + kb, X_q8 + kb * M, total);
     }
 
     #pragma unroll
@@ -1147,8 +1144,8 @@ __global__ __launch_bounds__(128, 4) void k_q4_0_gemv_gate_up_swiglu_sdot4(
     for (int m = 0; m < M; ++m) { g_acc[m] = 0.0f; u_acc[m] = 0.0f; }
 
     for (int kb = sub_lane; kb < nblk; kb += 8) {
-        q4_0_sdot4_block_multi<M>(wg_row + kb, X_q8, kb, nblk, g_acc);
-        q4_0_sdot4_block_multi<M>(wu_row + kb, X_q8, kb, nblk, u_acc);
+        q4_0_sdot4_block_multi<M>(wg_row + kb, X_q8 + kb * M, g_acc);
+        q4_0_sdot4_block_multi<M>(wu_row + kb, X_q8 + kb * M, u_acc);
     }
 
     #pragma unroll
@@ -1200,7 +1197,7 @@ __global__ __launch_bounds__(128, 4) void k_quantize_q8_act_batch(
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) isum += __shfl_xor(isum, offset, 32);
 
-    Q8ActBlock& dst = out_q8[static_cast<int64_t>(m) * ngrp + g];
+    Q8ActBlock& dst = out_q8[static_cast<int64_t>(g) * M + m];
     if ((lane & 3) == 0) {
         dst.qs[lane >> 2] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
     }

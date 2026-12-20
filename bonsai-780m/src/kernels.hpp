@@ -120,7 +120,7 @@ void launch_quantize_q8_act(
     int K,
     hipStream_t stream = 0);
 
-// Batch quantize FP32 X[M, K] -> Q8ActBlock[M, K/32]
+// Batch quantize FP32 X[M, K] -> interleaved Q8ActBlock[(K/32) * M] ([g * M + m]; identical to [g] for M=1)
 void launch_quantize_q8_act_batch(
     const float* X,
     Q8ActBlock* out_q8,
@@ -128,7 +128,7 @@ void launch_quantize_q8_act_batch(
     hipStream_t stream = 0);
 
 // Multi-token (M = 1..4) sdot4 PTQ1_0 GEMV: reads W ONCE for all M tokens!
-//   X_q8: [M, K/32] Q8ActBlock
+//   X_q8: interleaved Q8ActBlock[(K/32) * M] indexed as [g * M + m] (identical to [g] for M=1)
 //   Y: [M, N] float
 //   residual_add: optional [M, N] float
 void launch_ptq1_gemv_sdot4_multi(
@@ -149,7 +149,7 @@ void launch_ptq1_gemv_gate_up_swiglu_sdot4_multi(
     hipStream_t stream = 0);
 
 // Q4_0 sdot4 GEMV (M = 1..4) for blk.64 MTP draft layer:
-//   W: [N, K/32] block_q4_0, X_q8: [M, K/32] Q8ActBlock, Y: [M, N] float
+//   W: [N, K/32] block_q4_0, X_q8: interleaved [g * M + m] Q8ActBlock, Y: [M, N] float
 void launch_q4_0_gemv_sdot4(
     const block_q4_0* W,
     const Q8ActBlock* X_q8,
@@ -341,6 +341,45 @@ void launch_gated_delta_net(
     float eps = 1e-6f,
     hipStream_t stream = 0);
 
+// Fused MTP verify Conv1D (k=4) + SiLU for M = 1..4 in a single launch:
+//   Writes intermediate conv_state [3, conv_dim] after m=0..M-2 directly to conv_ckpt[m]
+//   and final conv_state after m=M-1 to conv_state.
+//   Unused checkpoint pointers (e.g. conv_ckpt1/2 for M=2) may be nullptr.
+void launch_ssm_conv1d_silu_verify(
+    const float* qkv_in,
+    const float* conv_w,
+    float* conv_state,
+    float* conv_ckpt0,
+    float* conv_ckpt1,
+    float* conv_ckpt2,
+    float* qkv_out,
+    int M, int conv_dim,
+    int kernel_size = 4,
+    hipStream_t stream = 0);
+
+// Fused MTP verify Gated DeltaNet for M = 1..4 in a single launch:
+//   m=0 reads state -> writes ssm_ckpt0 (or state if M==1)
+//   m=1 reads ssm_ckpt0 -> writes state (if M==2) or ssm_ckpt1 (if M>2)
+//   m=2 reads ssm_ckpt1 -> writes state (if M==3) or ssm_ckpt2 (if M>3)
+//   m=3 reads ssm_ckpt2 -> writes state
+//   Unused checkpoint pointers may be nullptr.
+void launch_gated_delta_net_verify(
+    const float* qkv_conv,
+    const float* z,
+    const float* alpha_raw,
+    const float* beta_raw,
+    const float* ssm_dt_bias,
+    const float* ssm_a,
+    const float* ssm_norm_w,
+    float* state,
+    float* ssm_ckpt0,
+    float* ssm_ckpt1,
+    float* ssm_ckpt2,
+    float* out,
+    int M, int hd, int num_k_heads, int num_v_heads,
+    float eps = 1e-6f,
+    hipStream_t stream = 0);
+
 // Fast GPU argmax over logits[0..n-1]; writes winning token index to *out_idx (device ptr)
 void launch_argmax(
     const float* logits,
@@ -382,7 +421,7 @@ void launch_hadamard_gdn_grouped_q8(
     int hd, int nk, int rep,
     hipStream_t stream = 0);
 
-// Batch (M >= 1) versions of fused Norm/Hadamard -> Q8ActBlock[M, D/32] for MTP verify
+// Batch (M >= 1) versions of fused Norm/Hadamard -> interleaved Q8ActBlock[(D/32) * M] ([g * M + m]) for MTP verify
 void launch_rmsnorm_hadamard_q8_batch(
     const float* x,
     const float* weight,
