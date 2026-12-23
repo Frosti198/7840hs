@@ -1,0 +1,167 @@
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
+
+#include "kernels_puli.hpp"
+
+struct PuliConfig {
+    static constexpr int HIDDEN      = 6656;
+    static constexpr int INTER       = 19968;
+    static constexpr int NUM_LAYERS  = 52;
+    static constexpr int NUM_HEADS   = 32;
+    static constexpr int NUM_KV      = 2;
+    static constexpr int HEAD_DIM    = 128;
+    static constexpr int Q_DIM       = NUM_HEADS * HEAD_DIM; // 4096
+    static constexpr int KV_DIM      = NUM_KV * HEAD_DIM;    // 256
+    static constexpr int VOCAB       = 202048;
+    static constexpr int SLIDING_WIN = 2048;
+    static constexpr float RMS_EPS      = 1e-5f;
+    static constexpr float POST_EPS     = 1e-8f;
+    static constexpr float QK_SCALE     = 3.87f;
+    static constexpr float OUT_MULT     = 0.19611613513818404f;
+    static constexpr float SOFTCAP      = 20.0f;
+
+    static constexpr bool is_sliding(int layer_idx) {
+        return (layer_idx % 4) != 3;
+    }
+};
+
+struct TernaryMat {
+    uint32_t* q2 = nullptr;   // 2-bit bit-interleaved [M, K/16] for RDNA3 sudot4!
+    uint8_t*  s  = nullptr;
+    uint8_t*  g  = nullptr;
+    __half*   r  = nullptr;
+    __half*   d  = nullptr;
+    int M = 0, K = 0;
+};
+
+struct QuadOrInt8Mat {
+    void*   q = nullptr;   // uint8_t* for quad4, int8_t* for int8
+    __half* s = nullptr;
+    __half* d = nullptr;
+    int M = 0, K = 0;
+    bool is_int8 = false;
+};
+
+struct PuliLayerWeights {
+    hip_bfloat16* input_norm = nullptr;
+    hip_bfloat16* post_attn_norm = nullptr;
+    hip_bfloat16* pre_ffn_norm = nullptr;
+    hip_bfloat16* post_ffn_norm = nullptr;
+
+    TernaryMat    q_proj;
+    QuadOrInt8Mat k_proj;
+    QuadOrInt8Mat v_proj;
+    TernaryMat    attn_gate;
+    TernaryMat    o_proj;
+
+    TernaryMat    mlp_gate;
+    TernaryMat    mlp_up;
+    TernaryMat    mlp_down;
+};
+
+struct GenerateParams {
+    int max_tokens = 256;
+    float temperature = 0.0f;
+    float top_p = 0.95f;
+    int top_k = 64;
+    uint64_t seed = 42;
+};
+
+struct GenerateStats {
+    int prompt_tokens = 0;
+    int generated_tokens = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+};
+
+class PuliEngine {
+public:
+    PuliEngine() = default;
+    ~PuliEngine();
+
+    PuliEngine(const PuliEngine&) = delete;
+    PuliEngine& operator=(const PuliEngine&) = delete;
+
+    bool load(const std::string& model_dir, int max_ctx = 8192, bool use_graph = true, bool h2o_kv = false, int h2o_slots = 512);
+    void reset_kv();
+
+    // Run single token forward pass at current pos_, advances pos_, returns argmax token id
+    int forward_token(int token_id, bool compute_logits = true);
+
+    // Full generation loop; calls on_token(tok_id) for each generated token (return false to stop)
+    GenerateStats generate(
+        const std::vector<int>& prompt_ids,
+        const GenerateParams& params,
+        const std::function<bool(int)>& on_token
+    );
+
+    // Copy last logits to host (for parity testing or sampling)
+    void get_logits(std::vector<float>& out_logits);
+
+    int max_ctx() const { return max_ctx_; }
+    size_t vram_bytes() const { return total_gpu_bytes_; }
+
+private:
+    void* gpu_alloc(size_t nbytes);
+    void* gpu_upload(const void* src, size_t nbytes);
+    void emit_step_kernels(bool compute_logits, hipStream_t stream);
+    void build_graphs();
+    int sample_from_logits(const GenerateParams& params, uint64_t& rng_state);
+
+    int max_ctx_ = 8192;
+    int pos_ = 0;
+    bool use_graph_ = true;
+    bool h2o_kv_ = false;
+    int h2o_slots_ = 512;
+    size_t total_gpu_bytes_ = 0;
+    size_t kv_gpu_bytes_ = 0;
+    std::vector<void*> gpu_allocs_;
+
+    hipStream_t stream_ = nullptr;
+    hipGraph_t graph_decode_ = nullptr;
+    hipGraphExec_t exec_decode_ = nullptr;
+    hipGraph_t graph_prefill_ = nullptr;
+    hipGraphExec_t exec_prefill_ = nullptr;
+
+    // Embeddings & head
+    uint8_t* d_emb_q_ = nullptr;
+    __half*  d_emb_s_ = nullptr;
+    __half*  d_emb_d_ = nullptr;
+    hip_bfloat16* d_final_norm_ = nullptr;
+    QuadOrInt8Mat head_;
+
+    // 52 layers
+    PuliLayerWeights layers_[PuliConfig::NUM_LAYERS];
+
+    // KV caches
+    __half* d_k_cache_[PuliConfig::NUM_LAYERS] = {};
+    __half* d_v_cache_[PuliConfig::NUM_LAYERS] = {};
+    float*  d_h2o_scores_[PuliConfig::NUM_LAYERS] = {};
+    int cache_cap_[PuliConfig::NUM_LAYERS] = {};
+
+    // Scratch buffers
+    float* d_x_ = nullptr;         // [6656]
+    float* d_norm_ = nullptr;      // [6656]
+    float* d_rot_ = nullptr;       // [19968] (for quad4 / int8)
+    Q8Blk16* d_q8_ = nullptr;      // [19968/16] (for RDNA3 sudot4 ternary)
+    float* d_q_ = nullptr;         // [4096]
+    float* d_k_ = nullptr;         // [256]
+    float* d_v_ = nullptr;         // [256]
+    float* d_agate_ = nullptr;     // [4096]
+    float* d_attn_ = nullptr;      // [4096]
+    float* d_branch_ = nullptr;    // [6656]
+    float* d_mgate_ = nullptr;     // [19968]
+    float* d_mup_ = nullptr;       // [19968]
+    float* d_logits_ = nullptr;    // [202048]
+
+    int* d_token_ = nullptr;       // [1]
+    int* d_pos_ = nullptr;         // [1]
+    int* d_argmax_ = nullptr;      // [1]
+    std::vector<float> h_logits_;
+};

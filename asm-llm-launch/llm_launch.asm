@@ -52,11 +52,13 @@ section .rodata
     proc_path:          db "/proc", 0
 
     script_bonsai:      db "/home/erolox/bmoe-7840hs/start-bonsai.sh", 0
+    script_puli:        db "/home/erolox/bmoe-7840hs/start-puli.sh", 0
     script_nanbeige:    db "/home/erolox/bmoe-7840hs/start-nanbeige.sh", 0
     script_qwen4:       db "/home/erolox/bmoe-7840hs/start-qwen4.sh", 0
     extra_env_q6:       db "BMOE_MODEL=/home/erolox/models/Nanbeige4.3-3B-Q6_K.gguf", 0
 
     name_bonsai:        db "Bonsai-780M 27B", 0
+    name_puli:          db "Loyal Puli 30B (780M)", 0
     name_nanbeige:      db "Nanbeige 4.3 3B (IQ4_NL)", 0
     name_q6:            db "Nanbeige 4.3 3B (Q6_K)", 0
     name_qwen4:         db "Qwen4 35B-A3B MoE", 0
@@ -79,6 +81,7 @@ section .rodata
 
     cmd_menu:           db "menu", 0
     cmd_bonsai:         db "bonsai", 0
+    cmd_puli:           db "puli", 0
     cmd_nanbeige:       db "nanbeige", 0
     cmd_q6:             db "q6", 0
     cmd_qwen4:          db "qwen4", 0
@@ -89,7 +92,7 @@ section .rodata
     str_running:        db "running", 10, 0
     str_stopped:        db "stopped", 10, 0
     str_stopped_cap:    db "Stopped", 10, 0
-    str_usage:          db "Usage: llm-launch [menu|bonsai|nanbeige|q6|qwen4|open|stop|status]", 10, 0
+    str_usage:          db "Usage: llm-launch [menu|bonsai|puli|nanbeige|q6|qwen4|open|stop|status]", 10, 0
     str_prompt_pre:     db "LLM [", 0
     str_prompt_suf:     db "] > ", 0
 
@@ -105,6 +108,7 @@ section .rodata
 
     menu_items:
         db "[BONSAI] Bonsai-780M 27B (Свой движок | 68 pp / 12.7 tg | 370 KB)", 10
+        db "[PULI]   Loyal Puli 30B (Свой движок | 11 pp / 10.0 tg | O(1) KV)", 10
         db "[FAST]   Nanbeige 4.3 3B (IQ4_NL | ROCm0 + WMMA | 194 tok/s)", 10
         db "[HQ]     Nanbeige 4.3 3B (Q6_K   | ROCm0 + WMMA | Качество)", 10
         db "[MOE]    Qwen4 35B-A3B MoE (IQ3_XXS | Zen4 AVX-512)", 10
@@ -115,10 +119,12 @@ section .rodata
     pat_bmoe:           db "bmoe-server", 0
     pat_llama:          db "llama-server", 0
     pat_bonsai:         db "bonsai-780m", 0
+    pat_puli:           db "puli-780m", 0
     pat_port:           db "--port 8765", 0
     pat_port_nul:       db "--port", 0
 
     key_bonsai:         db "BONSAI", 0
+    key_puli:           db "PULI", 0
     key_iq4:            db "IQ4_NL", 0
     key_q6:             db "Q6_K", 0
     key_qwen4:          db "Qwen4", 0
@@ -703,6 +709,17 @@ scan_proc_llm:
     lea rdi, [cmdline_buf]
     mov rsi, r9
     lea rdx, [pat_bonsai]
+    push r8
+    push r9
+    call memstr_avx512
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .matched
+
+    lea rdi, [cmdline_buf]
+    mov rsi, r9
+    lea rdx, [pat_puli]
     push r8
     push r9
     call memstr_avx512
@@ -1491,9 +1508,21 @@ pick_menu:
     lea rdx, [key_bonsai]
     call memstr_avx512
     test eax, eax
-    jz .chk_iq4
+    jz .chk_puli
     lea rdi, [name_bonsai]
     lea rsi, [script_bonsai]
+    xor edx, edx
+    call start_profile
+    jmp .menu_ret
+.chk_puli:
+    lea rdi, [choice_buf]
+    mov rsi, rbx
+    lea rdx, [key_puli]
+    call memstr_avx512
+    test eax, eax
+    jz .chk_iq4
+    lea rdi, [name_puli]
+    lea rsi, [script_puli]
     xor edx, edx
     call start_profile
     jmp .menu_ret
@@ -1668,6 +1697,12 @@ _start:
     jz .do_bonsai
 
     mov rdi, r15
+    lea rsi, [cmd_puli]
+    call streq
+    test eax, eax
+    jz .do_puli
+
+    mov rdi, r15
     lea rsi, [cmd_nanbeige]
     call streq
     test eax, eax
@@ -1718,6 +1753,15 @@ _start:
 .do_bonsai:
     lea rdi, [name_bonsai]
     lea rsi, [script_bonsai]
+    xor edx, edx
+    call start_profile
+    mov edi, eax
+    mov eax, SYS_exit
+    syscall
+
+.do_puli:
+    lea rdi, [name_puli]
+    lea rsi, [script_puli]
     xor edx, edx
     call start_profile
     mov edi, eax

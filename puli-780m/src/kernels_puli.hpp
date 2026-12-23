@@ -1,0 +1,163 @@
+#pragma once
+#include <cstdint>
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
+
+// 16-element int8 quantized activation block (matches 16-element gain block!)
+// 24 bytes per 16 elements -> 10 KiB for K=6656, 30 KiB for K=19968 (fits in 64 KiB RDNA3 LDS!)
+struct alignas(8) Q8Blk16 {
+    int32_t q[4];   // 16 signed int8 values in bit-interleaved layout matching q2
+    float   d;      // dequant scale (amax / 127.0f)
+    int32_t isum;   // sum of all 16 int8 values (for exact {0,1,2} -> {-1,0,+1} bias correction)
+};
+
+// Initialize constant LUT tables on GPU (TRIT_LUT[243][5], EXP2_LUT[256], GAIN_LUT[4])
+void puli_init_luts();
+
+// One-time GPU repack: 5-trit/byte q[ceil(M*K/5)] -> 2-bit bit-interleaved uint32_t q2[M * (K/16)]
+void puli_repack_ternary_5to2(
+    const uint8_t* d_q5,
+    uint32_t*      d_q2,
+    int M, int K,
+    hipStream_t stream
+);
+
+// Embedding lookup + 3-bit unpack + rot(d) + RMSNorm (eps=1e-5) -> fp32 hidden[6656]
+void puli_embed_token_f32(
+    const uint8_t* d_emb_q,
+    const __half*  d_emb_s,
+    const __half*  d_emb_d,
+    const int*     d_token_ptr,
+    float* d_out,
+    float rms_eps,
+    hipStream_t stream
+);
+
+// Centered RMSNorm: out = (x * rsqrt(mean(x^2) + eps)) * (1.0 + w_bf16)
+void puli_centered_rmsnorm_f32(
+    const float* d_in,
+    const hip_bfloat16* d_w,
+    float* d_out,
+    int dim,
+    float eps,
+    hipStream_t stream
+);
+
+// Standard RMSNorm: out = (x * rsqrt(mean(x^2) + eps)) * w_bf16
+void puli_rmsnorm_f32(
+    const float* d_in,
+    const hip_bfloat16* d_w,
+    float* d_out,
+    int dim,
+    float eps,
+    hipStream_t stream
+);
+
+// Fused Centered RMSNorm + Residual Add: x = x + centered_rmsnorm(branch, w, eps)
+void puli_centered_rmsnorm_res_add_f32(
+    float* d_x,
+    const float* d_branch,
+    const hip_bfloat16* d_w,
+    int dim,
+    float eps,
+    hipStream_t stream
+);
+
+// Fused x_rot = FWHT_512(x * d_f16) -> fp32 (for quad4/int8)
+void puli_mul_fwht512_f32(
+    const float* d_x,
+    const __half* d_d,
+    float* d_out,
+    int dim,
+    hipStream_t stream
+);
+
+// Fused x_rot = FWHT_512(x * d_f16) -> Q8Blk16[dim/16] (for RDNA3 sudot4 ternary GEMV!)
+void puli_mul_fwht512_q8(
+    const float* d_x,
+    const __half* d_d,
+    Q8Blk16* d_q8_out,
+    int dim,
+    hipStream_t stream
+);
+
+// Ultra-fast RDNA 3 sudot4 Ternary GEMV (0-LDS, 2 rows/warp): y[M] = W_q2 @ x_q8
+void puli_gemv_ternary_sdot4(
+    const uint32_t* d_q2,
+    const uint8_t*  d_s,
+    const uint8_t*  d_g,
+    const __half*   d_r,
+    const Q8Blk16*  d_x_q8,
+    float*          d_y,
+    int M, int K,
+    hipStream_t stream
+);
+
+// Ultra-fast RDNA 3 sudot4 4-bit Quad GEMV (0-LDS, 2 rows/warp): y[M] = W_quad4 @ x_q8
+void puli_gemv_quad4_sdot4(
+    const uint8_t* d_q,          // [M, K/2]  U8
+    const __half*  d_s,          // [M, K/64] F16
+    const Q8Blk16* d_x_q8,       // [K/16]    quantized rotated activations
+    float*         d_y,          // [M]       F32
+    int M, int K,
+    hipStream_t stream
+);
+
+// Int8 GEMV (protected v_proj layers)
+void puli_gemv_int8_f32(
+    const int8_t* d_q,           // [M, K]    I8
+    const __half* d_s,           // [M, K/64] F16
+    const float*  d_x_rot,       // [K]       F32
+    float*        d_y,           // [M]       F32
+    int M, int K,
+    hipStream_t stream
+);
+
+// QK-Norm (no weight) + q_scale(3.87) + conditional NeoX RoPE + write K,V to cache
+// If d_h2o_scores != nullptr and pos >= cache_cap, evicts lowest-score non-sink slot (O(1) H2O!)
+void puli_qk_norm_rope_kv_write(
+    float* d_q,
+    float* d_k,
+    const float* d_v,
+    __half* d_k_cache,
+    __half* d_v_cache,
+    float* d_h2o_scores,         // [cache_cap] or nullptr for standard ring/linear
+    const int* d_pos_ptr,
+    int cache_cap,
+    int use_rope,
+    float qk_scale,
+    float rms_eps,
+    hipStream_t stream
+);
+
+// GQA 32:2 Attention Decode + Sigmoid Gate multiply (+ optional H2O score update)
+void puli_gqa_attn_decode_gated(
+    const float*  d_q,
+    const __half* d_k_cache,
+    const __half* d_v_cache,
+    float*        d_h2o_scores,  // [cache_cap] or nullptr
+    const float*  d_gate,
+    float*        d_out,
+    const int*    d_pos_ptr,
+    int           cache_cap,
+    int           sliding_win,
+    hipStream_t   stream
+);
+
+// Fused SiLU(gate) * up
+void puli_silu_mul_f32(
+    const float* d_gate,
+    const float* d_up,
+    float* d_out,
+    int dim,
+    hipStream_t stream
+);
+
+// Argmax over vocab logits -> writes best token id to d_argmax[0]
+void puli_argmax_f32(
+    const float* d_logits,
+    int vocab_size,
+    int* d_argmax,
+    hipStream_t stream
+);
