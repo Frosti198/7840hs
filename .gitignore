@@ -7,15 +7,27 @@ dist/
 
 # Compiled binaries
 asm-bt-guardian/noctalia-bt-guardian
+asm-camera-ctl/camera-snapshot-ctl
+asm-camera-ctl/camera-snapshot-wait
 asm-clip/asm-clip
 asm-clip/bench_clip_opt
+asm-direnv-guard/asm-direnv-guard
+asm-du/asm-du
 asm-fetch/asm-fetch
 asm-fetch/bench_fetch
+asm-find/asm-find
+asm-fs/asm-fs
 asm-grep/asm-grep
+asm-idle/asm-idle
+asm-jd10-mode/jd10-mode
+asm-llm-launch/llm-launch
 asm-ls/asm-ls
 asm-ls/bench_ls
 asm-menu/asm-menu
 asm-menu/font_data.inc
+asm-multi-audio/asm-multi-audio
+asm-nice/asm-nice
+asm-niri-cast-privacy/niri-cast-privacy
 asm-niri-game-mode/niri-game-mode
 asm-niri-game-mode/bench_game_mode
 asm-niri-game-mode/bench_soa_vs_aos
@@ -23,9 +35,17 @@ asm-niri-msg/niri-msg
 asm-niri-msg/bench_niri_msg
 asm-noctalia-msg/noctalia-msg
 asm-noctalia-msg/bench_ipc
+asm-oomd/asm-oomd
 asm-prompt/asm-prompt
 asm-prompt/bench_prompt
 asm-rust-c-bench/bench_runner
+asm-sleep-guard/asm-sleep-guard
+asm-stream/asm-cat
+asm-stream/asm-head
+asm-stream/asm-tail
+asm-sysinfo/asm-sysinfo
+asm-wifi-probe/asm-wifi-probe
+asm-zram-recomp/asm-zram-recomp
 av1-cleanroom-bench/av1_bench
 av1-cleanroom-bench/*.ivf
 ds4-clone-pro/ds4-clone-tune
@@ -41,6 +61,7 @@ ft9201-driver/test_pam_dual
 jd10-hifi/test_jd10_hifi
 jd10-hifi/*.so
 max-opt-bench/bench_runner
+moodle-keepalive/moodle-keepalive
 rocm-rdna3-gemm/rdna3_gemm_bench
 rocm-rdna3-gemm/test_preload
 rocm-rdna3-gemm/*.so
