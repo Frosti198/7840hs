@@ -496,11 +496,16 @@ int PuliEngine::sample_from_logits(const GenerateParams& params, uint64_t& rng) 
         return h_logits_[a] > h_logits_[b];
     });
 
-    float max_l = h_logits_[idx[0]];
+    // Apply Puli's exact output_multiplier + softcap (tanh(y * mult / cap) * cap) before temperature!
+    auto softcap = [](float y) -> float {
+        return std::tanh(y * (PuliConfig::OUT_MULT / PuliConfig::SOFTCAP)) * PuliConfig::SOFTCAP;
+    };
+
+    float max_l = softcap(h_logits_[idx[0]]);
     std::vector<float> probs(k);
     float sum = 0.0f;
     for (int i = 0; i < k; ++i) {
-        float p = std::exp((h_logits_[idx[i]] - max_l) / params.temperature);
+        float p = std::exp((softcap(h_logits_[idx[i]]) - max_l) / params.temperature);
         probs[i] = p;
         sum += p;
     }

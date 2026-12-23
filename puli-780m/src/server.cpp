@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include <arpa/inet.h>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -180,7 +181,7 @@ struct JsonCursor {
 struct ChatReq {
     std::vector<std::pair<std::string, std::string>> messages;
     int max_tokens = 1024;
-    float temperature = 0.0f;
+    float temperature = 0.6f; // recommended default for Puli to prevent greedy thought loops
     bool stream = false;
     std::string strength = "low";
 };
@@ -408,6 +409,7 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
         GenerateParams gp;
         gp.max_tokens = req.max_tokens;
         gp.temperature = req.temperature;
+        gp.seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() | 1ULL;
 
         const std::string sep_user    = " to=user<|message|>";
         const std::string sep_thought = "<|message|>";
