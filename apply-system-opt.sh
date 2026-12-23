@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# apply-system-opt.sh — Idempotent root system optimization installer
+# Run once with: sudo /home/erolox/Games/apply-system-opt.sh
+#
+# What this does:
+#   1. Disables unneeded always-on services/timers:
+#        - ollama.service
+#        - bpftune.service (replaced by static sysctls below)
+#        - libvirtd.service (keeps libvirtd.socket for on-demand activation)
+#        - NetworkManager-wait-online.service
+#        - fstrim.timer
+#   2. Writes /etc/sysctl.d/99-memory-tuning.conf and applies it immediately:
+#        - vm.watermark_scale_factor = 60
+#        - Static network sysctls observed from bpftune journal
+#   3. Compiles /etc/ananicy.d/ rules to /etc/asm-nice.bin.
+#   4. Installs zero-libc NASM ELF64 binaries to /usr/local/sbin/:
+#        - asm-oomd
+#        - asm-nice
+#        - asm-zram-recomp
+#   5. Installs systemd units for asm-oomd and asm-nice (replacing systemd-oomd
+#      and ananicy-cpp) and updates zram-recomp.service to call asm-zram-recomp.
+#
+# Safe to re-run multiple times.
+
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "ERROR: Run this script as root: sudo $0" >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "[1/5] Disabling unneeded services/timers..."
+for unit in \
+    ollama.service \
+    bpftune.service \
+    NetworkManager-wait-online.service \
+    fstrim.timer
+do
+    if systemctl list-unit-files "$unit" &>/dev/null; then
+        systemctl disable --now "$unit" || true
+    fi
+done
+
+# Keep libvirtd.socket enabled for on-demand VM start, disable persistent daemon
+if systemctl list-unit-files libvirtd.service &>/dev/null; then
+    systemctl disable --now libvirtd.service || true
+fi
+if systemctl list-unit-files libvirtd.socket &>/dev/null; then
+    systemctl enable --now libvirtd.socket || true
+fi
+
+echo "[2/5] Writing /etc/sysctl.d/99-memory-tuning.conf..."
+cat > /etc/sysctl.d/99-memory-tuning.conf <<'EOF'
+# Smoother kswapd wakeups under memory pressure
+vm.watermark_scale_factor = 60
+
+# Static network sysctls previously auto-tuned by bpftune (see journalctl -u bpftune)
+net.ipv4.tcp_rmem = 4096 131072 81920000
+net.core.netdev_budget = 375
+net.core.netdev_budget_usecs = 2500
+EOF
+sysctl -p /etc/sysctl.d/99-memory-tuning.conf
+
+echo "[3/5] Installing zero-libc NASM binaries to /usr/local/sbin/..."
+install -Dm755 "${SCRIPT_DIR}/asm-oomd/asm-oomd" /usr/local/sbin/asm-oomd
+install -Dm755 "${SCRIPT_DIR}/asm-nice/asm-nice" /usr/local/sbin/asm-nice
+install -Dm755 "${SCRIPT_DIR}/asm-zram-recomp/asm-zram-recomp" /usr/local/sbin/asm-zram-recomp
+
+echo "[4/5] Compiling /etc/ananicy.d/ rules to /etc/asm-nice.bin..."
+if [[ -d /etc/ananicy.d ]]; then
+    python3 "${SCRIPT_DIR}/asm-nice/compile_rules.py" \
+        --input /etc/ananicy.d \
+        --output /etc/asm-nice.bin
+else
+    echo "WARN: /etc/ananicy.d not found, skipping rule compilation."
+fi
+
+echo "[5/5] Installing systemd units (replacing systemd-oomd and ananicy-cpp)..."
+cat > /etc/systemd/system/asm-oomd.service <<'EOF'
+[Unit]
+Description=asm-oomd (zero-libc PSI memory pressure OOM killer)
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Conflicts=systemd-oomd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/asm-oomd
+Restart=on-failure
+RestartSec=2s
+OOMScoreAdjust=-900
+MemoryAccounting=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/asm-nice.service <<'EOF'
+[Unit]
+Description=asm-nice (zero-libc NETLINK_CONNECTOR process nice/ionice daemon)
+After=local-fs.target
+Conflicts=ananicy-cpp.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/asm-nice --rules /etc/asm-nice.bin
+Restart=on-failure
+RestartSec=2s
+OOMScoreAdjust=-900
+MemoryAccounting=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+if [[ -f /etc/systemd/system/zram-recomp.service ]]; then
+    cat > /etc/systemd/system/zram-recomp.service <<'EOF'
+[Unit]
+Description=ZRAM background recompression (idle/huge -> zstd) and zsmalloc compaction
+ConditionPathExists=/sys/block/zram0/mm_stat
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/asm-zram-recomp
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=20%
+EOF
+fi
+
+# Stop and disable legacy daemons before enabling asm-* replacements
+for legacy in systemd-oomd.service ananicy-cpp.service; do
+    if systemctl list-unit-files "$legacy" &>/dev/null; then
+        systemctl disable --now "$legacy" || true
+    fi
+done
+
+systemctl daemon-reload
+systemctl enable --now asm-oomd.service
+systemctl enable --now asm-nice.service
+
+# 5. Fix Mechrevo Wujie 14 (7840HS) s2idle 30-second spurious wake loop on AMDI0030:00 GPIO 0
+if [[ -f /etc/default/grub ]] && ! grep -q 'gpiolib_acpi.ignore_wake=AMDI0030:00@0' /etc/default/grub; then
+    echo "Patching /etc/default/grub with gpiolib_acpi.ignore_wake=AMDI0030:00@0..."
+    cp -a /etc/default/grub /etc/default/grub.bak-before-s2idle-fix
+    sed -i "s|\(GRUB_CMDLINE_LINUX_DEFAULT='[^']*\)'|\1 gpiolib_acpi.ignore_wake=AMDI0030:00@0'|" /etc/default/grub
+    grub-mkconfig -o /boot/grub/grub.cfg
+fi
+
+echo "Done! Reboot to activate GRUB s2idle fix, then verify with:"
+echo "  cat /proc/cmdline | grep ignore_wake"
+echo "  systemctl status asm-oomd asm-nice --no-pager"
+echo "  sysctl vm.watermark_scale_factor net.ipv4.tcp_rmem net.core.netdev_budget net.core.netdev_budget_usecs"
+echo "  /usr/local/sbin/asm-zram-recomp --dry-run"
