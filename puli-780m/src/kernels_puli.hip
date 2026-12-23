@@ -795,3 +795,553 @@ __global__ void k_argmax(const float* __restrict__ logits, int n, int* __restric
 void puli_argmax_f32(const float* d_logits, int vocab_size, int* d_argmax, hipStream_t stream) {
     k_argmax<<<1, 512, 0, stream>>>(d_logits, vocab_size, d_argmax);
 }
+
+// =============================================================================
+// Pass 4: Batched kernels (1 <= B <= 16) — read weights ONCE for all B tokens!
+// =============================================================================
+__global__ void k_embed_tokens_batch(
+    const uint8_t* __restrict__ emb_q,
+    const __half*  __restrict__ emb_s,
+    const __half*  __restrict__ emb_d,
+    const int*     __restrict__ tokens,
+    float*         __restrict__ out,
+    float rms_eps
+) {
+    int b = blockIdx.x;
+    int token_id = tokens[b];
+    float* out_b = out + (size_t)b * 6656;
+
+    __shared__ float s_blk[512];
+    __shared__ float s_red[32];
+
+    const uint8_t* q_row = emb_q + (size_t)token_id * 2496;
+    const __half*  s_row = emb_s + (size_t)token_id * 104;
+
+    int tid = threadIdx.x;
+    float sum_sq = 0.0f;
+
+    for (int ch = 0; ch < 13; ++ch) {
+        int base = ch * 512;
+        #pragma unroll
+        for (int rep = 0; rep < 2; ++rep) {
+            int local = tid + rep * 256;
+            int idx = base + local;
+            int grp8 = idx >> 3;
+            int sub  = idx & 7;
+            const uint8_t* p3 = q_row + grp8 * 3;
+            uint32_t packed = (uint32_t)p3[0] | ((uint32_t)p3[1] << 8) | ((uint32_t)p3[2] << 16);
+            int qval = (packed >> (sub * 3)) & 7;
+            float sc = __half2float(s_row[idx >> 6]);
+            s_blk[local] = ((float)qval - 3.5f) * sc;
+        }
+        __syncthreads();
+        fwht512_lds(s_blk, tid);
+        #pragma unroll
+        for (int rep = 0; rep < 2; ++rep) {
+            int local = tid + rep * 256;
+            int idx = base + local;
+            float v = s_blk[local] * __half2float(emb_d[idx]);
+            out_b[idx] = v;
+            sum_sq += v * v;
+        }
+        __syncthreads();
+    }
+
+    float total_sq = block_reduce_sum(sum_sq, s_red);
+    float inv_rms = rsqrtf(total_sq / 6656.0f + rms_eps);
+    for (int idx = tid; idx < 6656; idx += 256) out_b[idx] *= inv_rms;
+}
+
+void puli_embed_tokens_batch_f32(
+    const uint8_t* d_emb_q, const __half* d_emb_s, const __half* d_emb_d,
+    const int* d_tokens, int B, float* d_out, float rms_eps, hipStream_t stream
+) {
+    k_embed_tokens_batch<<<B, 256, 0, stream>>>(d_emb_q, d_emb_s, d_emb_d, d_tokens, d_out, rms_eps);
+}
+
+template <bool CENTERED>
+__global__ void k_rmsnorm_batch(
+    const float* __restrict__ in, const hip_bfloat16* __restrict__ w,
+    float* __restrict__ out, int dim, float eps
+) {
+    int b = blockIdx.x;
+    const float* in_b = in + (size_t)b * dim;
+    float* out_b = out + (size_t)b * dim;
+    __shared__ float s_red[32];
+    int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) { float v = in_b[i]; ss += v * v; }
+    float total = block_reduce_sum(ss, s_red);
+    float inv = rsqrtf(total / (float)dim + eps);
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float wf = float(w[i]);
+        if constexpr (CENTERED) wf += 1.0f;
+        out_b[i] = in_b[i] * inv * wf;
+    }
+}
+
+void puli_centered_rmsnorm_batch_f32(
+    const float* d_in, const hip_bfloat16* d_w, float* d_out, int dim, int B, float eps, hipStream_t stream
+) {
+    k_rmsnorm_batch<true><<<B, 256, 0, stream>>>(d_in, d_w, d_out, dim, eps);
+}
+
+void puli_rmsnorm_batch_f32(
+    const float* d_in, const hip_bfloat16* d_w, float* d_out, int dim, int B, float eps, hipStream_t stream
+) {
+    k_rmsnorm_batch<false><<<B, 256, 0, stream>>>(d_in, d_w, d_out, dim, eps);
+}
+
+__global__ void k_centered_rmsnorm_res_add_batch(
+    float* __restrict__ x, const float* __restrict__ branch,
+    const hip_bfloat16* __restrict__ w, int dim, float eps
+) {
+    int b = blockIdx.x;
+    float* x_b = x + (size_t)b * dim;
+    const float* br_b = branch + (size_t)b * dim;
+    __shared__ float s_red[32];
+    int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) { float v = br_b[i]; ss += v * v; }
+    float total = block_reduce_sum(ss, s_red);
+    float inv = rsqrtf(total / (float)dim + eps);
+    for (int i = tid; i < dim; i += blockDim.x) {
+        x_b[i] += br_b[i] * inv * (1.0f + float(w[i]));
+    }
+}
+
+void puli_centered_rmsnorm_res_add_batch_f32(
+    float* d_x, const float* d_branch, const hip_bfloat16* d_w, int dim, int B, float eps, hipStream_t stream
+) {
+    k_centered_rmsnorm_res_add_batch<<<B, 256, 0, stream>>>(d_x, d_branch, d_w, dim, eps);
+}
+
+__global__ void k_mul_fwht512_q8_batch(
+    const float* __restrict__ x, const __half* __restrict__ d,
+    Q8Blk16* __restrict__ out_q8, int dim
+) {
+    __shared__ float s[512];
+    int ch = blockIdx.x;
+    int b  = blockIdx.y;
+    int base = ch * 512;
+    int tid  = threadIdx.x;
+    const float* xb = x + (size_t)b * dim;
+    s[tid]       = xb[base + tid]       * __half2float(d[base + tid]);
+    s[tid + 256] = xb[base + tid + 256] * __half2float(d[base + tid + 256]);
+    __syncthreads();
+    fwht512_lds(s, tid);
+    if (tid < 32) {
+        const float* p = s + tid * 16;
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(p[i]));
+        float scale = amax / 127.0f;
+        float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        Q8Blk16 blk;
+        blk.d = scale;
+        int32_t isum = 0;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint32_t packed = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int qi = __float2int_rn(p[g * 4 + j] * inv_s);
+                qi = max(-127, min(127, qi));
+                isum += qi;
+                packed |= ((uint32_t)(uint8_t)(int8_t)qi << (j * 8));
+            }
+            blk.q[g] = (int32_t)packed;
+        }
+        blk.isum = isum;
+        out_q8[(size_t)b * (dim >> 4) + ch * 32 + tid] = blk;
+    }
+}
+
+void puli_mul_fwht512_q8_batch(
+    const float* d_x, const __half* d_d, Q8Blk16* d_q8_out, int dim, int B, hipStream_t stream
+) {
+    dim3 grid(dim / 512, B);
+    k_mul_fwht512_q8_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_q8_out, dim);
+}
+
+__global__ void k_mul_fwht512_f32_batch(
+    const float* __restrict__ x, const __half* __restrict__ d,
+    float* __restrict__ out, int dim
+) {
+    __shared__ float s[512];
+    int ch = blockIdx.x;
+    int b  = blockIdx.y;
+    int base = ch * 512;
+    int tid  = threadIdx.x;
+    const float* xb = x + (size_t)b * dim;
+    float* ob = out + (size_t)b * dim;
+    s[tid]       = xb[base + tid]       * __half2float(d[base + tid]);
+    s[tid + 256] = xb[base + tid + 256] * __half2float(d[base + tid + 256]);
+    __syncthreads();
+    fwht512_lds(s, tid);
+    ob[base + tid]       = s[tid];
+    ob[base + tid + 256] = s[tid + 256];
+}
+
+void puli_mul_fwht512_f32_batch(
+    const float* d_x, const __half* d_d, float* d_out, int dim, int B, hipStream_t stream
+) {
+    dim3 grid(dim / 512, B);
+    k_mul_fwht512_f32_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_out, dim);
+}
+
+// Batched Ternary GEMM: reads each weight ONCE for all B tokens! (B <= 16)
+template <int MAX_B>
+__global__ void k_gemm_ternary_sdot4_batch(
+    const uint32_t* __restrict__ q2,
+    const uint8_t*  __restrict__ s,
+    const uint8_t*  __restrict__ g,
+    const __half*   __restrict__ r,
+    const Q8Blk16*  __restrict__ x_q8,
+    float*          __restrict__ y,
+    int M, int K, int B
+) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 8 + wid;
+    if (row >= M) return;
+
+    const int n_blk16  = K >> 4;
+    const int n_blk128 = K >> 7;
+    const int n_blk64  = K >> 6;
+
+    const uint4*    q2_v4 = reinterpret_cast<const uint4*>(q2 + (size_t)row * n_blk16);
+    const uint8_t*  s_row = s + (size_t)row * n_blk128;
+    const uint16_t* g_u16 = reinterpret_cast<const uint16_t*>(g + (size_t)row * n_blk64);
+
+    float total[MAX_B];
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) total[b] = 0.0f;
+
+    for (int b128 = lane; b128 < n_blk128; b128 += 32) {
+        const uint4 w_lo = q2_v4[b128 * 2 + 0];
+        const uint4 w_hi = q2_v4[b128 * 2 + 1];
+        const float sc   = c_exp2_lut[s_row[b128]];
+        const uint32_t g16 = (uint32_t)g_u16[b128];
+
+        const uint32_t words[8] = {
+            w_lo.x, w_lo.y, w_lo.z, w_lo.w,
+            w_hi.x, w_hi.y, w_hi.z, w_hi.w
+        };
+        const int base_b16 = b128 << 3;
+
+        for (int b = 0; b < B; ++b) {
+            const Q8Blk16* xb_row = x_q8 + (size_t)b * n_blk16 + base_b16;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int sub = 0; sub < 8; ++sub) {
+                const uint32_t u = words[sub];
+                const Q8Blk16 xb = xb_row[sub];
+                int32_t sumi = 0;
+                sumi = rdna3_sudot4((int32_t)((u     ) & 0x03030303u), xb.q[0], sumi);
+                sumi = rdna3_sudot4((int32_t)((u >> 2) & 0x03030303u), xb.q[1], sumi);
+                sumi = rdna3_sudot4((int32_t)((u >> 4) & 0x03030303u), xb.q[2], sumi);
+                sumi = rdna3_sudot4((int32_t)((u >> 6) & 0x03030303u), xb.q[3], sumi);
+                acc = __builtin_fmaf(c_gain_lut[(g16 >> (sub * 2)) & 3u] * xb.d, (float)(sumi - xb.isum), acc);
+            }
+            total[b] = __builtin_fmaf(acc, sc, total[b]);
+        }
+    }
+
+    const float rr = __half2float(r[row]);
+    for (int b = 0; b < B; ++b) {
+        float v = warp_reduce_sum(total[b]);
+        if (lane == 0) y[(size_t)b * M + row] = v * rr;
+    }
+}
+
+void puli_gemm_ternary_sdot4_batch(
+    const uint32_t* d_q2, const uint8_t* d_s, const uint8_t* d_g, const __half* d_r,
+    const Q8Blk16* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
+) {
+    if (B == 1) {
+        puli_gemv_ternary_sdot4(d_q2, d_s, d_g, d_r, d_x_q8, d_y, M, K, stream);
+        return;
+    }
+    int blocks = (M + 7) / 8;
+    if (B <= 4) {
+        k_gemm_ternary_sdot4_batch<4><<<blocks, 256, 0, stream>>>(d_q2, d_s, d_g, d_r, d_x_q8, d_y, M, K, B);
+    } else {
+        k_gemm_ternary_sdot4_batch<PULI_MAX_BATCH><<<blocks, 256, 0, stream>>>(d_q2, d_s, d_g, d_r, d_x_q8, d_y, M, K, B);
+    }
+}
+
+template <int MAX_B>
+__global__ void k_gemm_quad4_sdot4_batch(
+    const uint8_t* __restrict__ q,
+    const __half*  __restrict__ s,
+    const Q8Blk16* __restrict__ x_q8,
+    float*         __restrict__ y,
+    int M, int K, int B
+) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 8 + wid;
+    if (row >= M) return;
+
+    const int n_blk16    = K >> 4;
+    const int n_blocks64 = K >> 6;
+    const uint4*  q_v4 = reinterpret_cast<const uint4*>(q + (size_t)row * (K >> 1));
+    const __half* s_r  = s + (size_t)row * n_blocks64;
+
+    float total[MAX_B];
+    #pragma unroll
+    for (int b = 0; b < MAX_B; ++b) total[b] = 0.0f;
+
+    for (int blk = lane; blk < n_blocks64; blk += 32) {
+        const uint4 a0 = q_v4[blk * 2 + 0];
+        const uint4 b0 = q_v4[blk * 2 + 1];
+        const float sc = __half2float(s_r[blk]);
+        const uint32_t w[8] = { a0.x, a0.y, a0.z, a0.w, b0.x, b0.y, b0.z, b0.w };
+        const int base_b16 = blk << 2;
+
+        for (int b = 0; b < B; ++b) {
+            const Q8Blk16* xb_row = x_q8 + (size_t)b * n_blk16 + base_b16;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const Q8Blk16 xb = xb_row[sub];
+                const uint32_t p_lo = w[sub * 2 + 0];
+                const uint32_t p_hi = w[sub * 2 + 1];
+                int32_t sumi = 0;
+                sumi = rdna3_sudot4(unpack_nibbles_4(p_lo & 0xFFFFu), xb.q[0], sumi);
+                sumi = rdna3_sudot4(unpack_nibbles_4(p_lo >> 16),     xb.q[1], sumi);
+                sumi = rdna3_sudot4(unpack_nibbles_4(p_hi & 0xFFFFu), xb.q[2], sumi);
+                sumi = rdna3_sudot4(unpack_nibbles_4(p_hi >> 16),     xb.q[3], sumi);
+                acc = __builtin_fmaf(xb.d, (float)sumi - 7.5f * (float)xb.isum, acc);
+            }
+            total[b] = __builtin_fmaf(acc, sc, total[b]);
+        }
+    }
+
+    for (int b = 0; b < B; ++b) {
+        float v = warp_reduce_sum(total[b]);
+        if (lane == 0) y[(size_t)b * M + row] = v;
+    }
+}
+
+void puli_gemm_quad4_sdot4_batch(
+    const uint8_t* d_q, const __half* d_s, const Q8Blk16* d_x_q8,
+    float* d_y, int M, int K, int B, hipStream_t stream
+) {
+    if (B == 1) {
+        puli_gemv_quad4_sdot4(d_q, d_s, d_x_q8, d_y, M, K, stream);
+        return;
+    }
+    int blocks = (M + 7) / 8;
+    if (B <= 4) {
+        k_gemm_quad4_sdot4_batch<4><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+    } else {
+        k_gemm_quad4_sdot4_batch<PULI_MAX_BATCH><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+    }
+}
+
+__global__ void k_gemm_int8_batch(
+    const int8_t* __restrict__ q, const __half* __restrict__ s,
+    const float* __restrict__ x_rot, float* __restrict__ y, int M, int K
+) {
+    int b    = blockIdx.y;
+    int wid  = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row  = blockIdx.x * 4 + wid;
+    if (row >= M) return;
+
+    const float* xb = x_rot + (size_t)b * K;
+    const int8_t* q_row = q + (size_t)row * K;
+    const __half* s_row = s + (size_t)row * (K >> 6);
+
+    float acc = 0.0f;
+    int n_blocks64 = K >> 6;
+    for (int blk = 0; blk < n_blocks64; ++blk) {
+        float sc = __half2float(s_row[blk]);
+        int col0 = blk * 64 + lane;
+        int col1 = col0 + 32;
+        acc += ((float)q_row[col0] * xb[col0] + (float)q_row[col1] * xb[col1]) * sc;
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[(size_t)b * M + row] = acc;
+}
+
+void puli_gemm_int8_batch_f32(
+    const int8_t* d_q, const __half* d_s, const float* d_x_rot,
+    float* d_y, int M, int K, int B, hipStream_t stream
+) {
+    dim3 grid((M + 3) / 4, B);
+    k_gemm_int8_batch<<<grid, 128, 0, stream>>>(d_q, d_s, d_x_rot, d_y, M, K);
+}
+
+__global__ void k_qk_norm_rope_kv_write_batch(
+    float* __restrict__ q, float* __restrict__ k, const float* __restrict__ v,
+    __half* __restrict__ k_cache, __half* __restrict__ v_cache, float* __restrict__ h2o_scores,
+    int pos_base, int cache_cap, int use_rope, float qk_scale, float rms_eps
+) {
+    __shared__ float s_red[32];
+    int h   = blockIdx.x;
+    int b   = blockIdx.y;
+    int tid = threadIdx.x;
+    int pos = pos_base + b;
+
+    float* vec = (h < 32) ? (q + (size_t)b * 4096 + h * 128) : (k + (size_t)b * 256 + (h - 32) * 128);
+    float x0 = vec[tid];
+    float x1 = vec[tid + 64];
+    float ss = x0 * x0 + x1 * x1;
+    float total = block_reduce_sum(ss, s_red);
+    float inv = rsqrtf(total / 128.0f + rms_eps);
+    if (h < 32) inv *= qk_scale;
+    x0 *= inv;
+    x1 *= inv;
+
+    if (use_rope) {
+        float freq = 1.0f / powf(500000.0f, (float)(tid * 2) / 128.0f);
+        float ang  = (float)pos * freq;
+        float cs, sn;
+        sincosf(ang, &sn, &cs);
+        float y0 = x0 * cs - x1 * sn;
+        float y1 = x1 * cs + x0 * sn;
+        x0 = y0;
+        x1 = y1;
+    }
+
+    vec[tid]      = x0;
+    vec[tid + 64] = x1;
+
+    if (h >= 32) {
+        int kv_h = h - 32;
+        int slot = pos % cache_cap;
+        if (h2o_scores != nullptr && pos >= cache_cap) {
+            // In batched mode beyond cache_cap, ring-overwrite non-sink slots [4..cache_cap-1]
+            slot = 4 + ((pos - 4) % (cache_cap - 4));
+        }
+        if (h2o_scores != nullptr && kv_h == 0 && tid == 0) {
+            h2o_scores[slot] = 1.0f;
+        }
+        size_t off = ((size_t)slot * 2 + kv_h) * 128;
+        k_cache[off + tid]      = __float2half(x0);
+        k_cache[off + tid + 64] = __float2half(x1);
+        const float* v_vec = v + (size_t)b * 256 + kv_h * 128;
+        v_cache[off + tid]      = __float2half(v_vec[tid]);
+        v_cache[off + tid + 64] = __float2half(v_vec[tid + 64]);
+    }
+}
+
+void puli_qk_norm_rope_kv_write_batch(
+    float* d_q, float* d_k, const float* d_v,
+    __half* d_k_cache, __half* d_v_cache, float* d_h2o_scores,
+    int pos_base, int B, int cache_cap, int use_rope,
+    float qk_scale, float rms_eps, hipStream_t stream
+) {
+    dim3 grid(34, B);
+    k_qk_norm_rope_kv_write_batch<<<grid, 64, 0, stream>>>(
+        d_q, d_k, d_v, d_k_cache, d_v_cache, d_h2o_scores,
+        pos_base, cache_cap, use_rope, qk_scale, rms_eps
+    );
+}
+
+__global__ void k_gqa_attn_causal_batch_gated(
+    const float*  __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    float*        __restrict__ h2o_scores,
+    const float*  __restrict__ gate,
+    float*        __restrict__ out,
+    int pos_base, int cache_cap, int sliding_win
+) {
+    __shared__ float s_red[32];
+    int qh  = blockIdx.x;
+    int b   = blockIdx.y;
+    int tid = threadIdx.x;
+    int kvh = qh >> 4;
+    int pos = pos_base + b;
+
+    int start_t = 0;
+    int end_t   = pos;
+    if (h2o_scores != nullptr) {
+        start_t = 0;
+        end_t   = (pos < cache_cap) ? pos : (cache_cap - 1);
+    } else if (sliding_win > 0 && pos >= sliding_win) {
+        start_t = pos - sliding_win + 1;
+    }
+
+    constexpr float ATTN_SCALE = 0.08838834764831845f;
+    float q_val = q[(size_t)b * 4096 + qh * 128 + tid] * ATTN_SCALE;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc_v = 0.0f;
+
+    for (int t = start_t; t <= end_t; ++t) {
+        int slot = (h2o_scores != nullptr) ? t : (t % cache_cap);
+        size_t off = ((size_t)slot * 2 + kvh) * 128;
+        float k_val = __half2float(k_cache[off + tid]);
+        float score = block_reduce_sum(q_val * k_val, s_red);
+
+        float new_max = fmaxf(m_max, score);
+        float alpha   = expf(m_max - new_max);
+        float p       = expf(score - new_max);
+
+        l_sum = l_sum * alpha + p;
+        acc_v = acc_v * alpha + p * __half2float(v_cache[off + tid]);
+        m_max = new_max;
+    }
+
+    float attn_val = (l_sum > 0.0f) ? (acc_v / l_sum) : 0.0f;
+    size_t out_idx = (size_t)b * 4096 + qh * 128 + tid;
+    float g_val = gate[out_idx];
+    out[out_idx] = attn_val * (1.0f / (1.0f + expf(-g_val)));
+}
+
+void puli_gqa_attn_causal_batch_gated(
+    const float* d_q, const __half* d_k_cache, const __half* d_v_cache,
+    float* d_h2o_scores, const float* d_gate, float* d_out,
+    int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream
+) {
+    dim3 grid(32, B);
+    k_gqa_attn_causal_batch_gated<<<grid, 128, 0, stream>>>(
+        d_q, d_k_cache, d_v_cache, d_h2o_scores, d_gate, d_out,
+        pos_base, cache_cap, sliding_win
+    );
+}
+
+__global__ void k_argmax_batch(const float* __restrict__ logits, int n, int* __restrict__ out_idx) {
+    int b = blockIdx.x;
+    const float* lb = logits + (size_t)b * n;
+    __shared__ float s_val[32];
+    __shared__ int   s_idx[32];
+
+    int tid = threadIdx.x;
+    float best_v = -1e30f;
+    int   best_i = 0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        float v = lb[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    int lane = tid & 31;
+    int wid  = tid >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor(best_v, offset, 32);
+        int   oi = __shfl_xor(best_i, offset, 32);
+        if (ov > best_v) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { s_val[wid] = best_v; s_idx[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        int nw = (int)(blockDim.x >> 5);
+        best_v = (lane < nw) ? s_val[lane] : -1e30f;
+        best_i = (lane < nw) ? s_idx[lane] : 0;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor(best_v, offset, 32);
+            int   oi = __shfl_xor(best_i, offset, 32);
+            if (ov > best_v) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) out_idx[b] = best_i;
+    }
+}
+
+void puli_argmax_batch_f32(const float* d_logits, int vocab_size, int B, int* d_argmax, hipStream_t stream) {
+    k_argmax_batch<<<B, 512, 0, stream>>>(d_logits, vocab_size, d_argmax);
+}

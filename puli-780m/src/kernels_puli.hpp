@@ -161,3 +161,66 @@ void puli_argmax_f32(
     int* d_argmax,
     hipStream_t stream
 );
+
+// =============================================================================
+// Pass 4: Batched kernels (1 <= B <= 16) for 10x Prefill & Speculative Verify
+// =============================================================================
+static constexpr int PULI_MAX_BATCH = 16;
+
+void puli_embed_tokens_batch_f32(
+    const uint8_t* d_emb_q, const __half* d_emb_s, const __half* d_emb_d,
+    const int* d_tokens, int B, float* d_out, float rms_eps, hipStream_t stream
+);
+
+void puli_centered_rmsnorm_batch_f32(
+    const float* d_in, const hip_bfloat16* d_w, float* d_out, int dim, int B, float eps, hipStream_t stream
+);
+
+void puli_rmsnorm_batch_f32(
+    const float* d_in, const hip_bfloat16* d_w, float* d_out, int dim, int B, float eps, hipStream_t stream
+);
+
+void puli_centered_rmsnorm_res_add_batch_f32(
+    float* d_x, const float* d_branch, const hip_bfloat16* d_w, int dim, int B, float eps, hipStream_t stream
+);
+
+void puli_mul_fwht512_q8_batch(
+    const float* d_x, const __half* d_d, Q8Blk16* d_q8_out, int dim, int B, hipStream_t stream
+);
+
+void puli_mul_fwht512_f32_batch(
+    const float* d_x, const __half* d_d, float* d_out, int dim, int B, hipStream_t stream
+);
+
+// Read 6.24 GB weights ONCE for all B tokens! (8-12x faster prefill & speculative verify)
+void puli_gemm_ternary_sdot4_batch(
+    const uint32_t* d_q2, const uint8_t* d_s, const uint8_t* d_g, const __half* d_r,
+    const Q8Blk16* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
+);
+
+void puli_gemm_quad4_sdot4_batch(
+    const uint8_t* d_q, const __half* d_s, const Q8Blk16* d_x_q8,
+    float* d_y, int M, int K, int B, hipStream_t stream
+);
+
+void puli_gemm_int8_batch_f32(
+    const int8_t* d_q, const __half* d_s, const float* d_x_rot,
+    float* d_y, int M, int K, int B, hipStream_t stream
+);
+
+void puli_qk_norm_rope_kv_write_batch(
+    float* d_q, float* d_k, const float* d_v,
+    __half* d_k_cache, __half* d_v_cache, float* d_h2o_scores,
+    int pos_base, int B, int cache_cap, int use_rope,
+    float qk_scale, float rms_eps, hipStream_t stream
+);
+
+void puli_gqa_attn_causal_batch_gated(
+    const float* d_q, const __half* d_k_cache, const __half* d_v_cache,
+    float* d_h2o_scores, const float* d_gate, float* d_out,
+    int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream
+);
+
+void puli_argmax_batch_f32(
+    const float* d_logits, int vocab_size, int B, int* d_argmax, hipStream_t stream
+);

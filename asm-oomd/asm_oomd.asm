@@ -68,9 +68,10 @@ prot_alacritty:  db "alacritty", 0
 prot_systemd:    db "systemd", 0
 prot_fish:       db "fish", 0
 prot_dbus:       db "dbus-broker", 0
+prot_agy:        db "agy", 0
 
 prot_table:
-    dq prot_niri, prot_noctalia, prot_alacritty, prot_systemd, prot_fish, prot_dbus, 0
+    dq prot_niri, prot_noctalia, prot_alacritty, prot_systemd, prot_fish, prot_dbus, prot_agy, 0
 
 msg_started:     db "asm-oomd: watching /proc/pressure/memory (full 800000 2000000)", 10
 msg_started_len  equ $ - msg_started

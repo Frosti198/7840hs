@@ -71,11 +71,14 @@ struct GenerateParams {
     float top_p = 0.95f;
     int top_k = 64;
     uint64_t seed = 42;
+    bool speculative = true;   // 4-gram prompt lookup + batched verify (M=4)
 };
 
 struct GenerateStats {
     int prompt_tokens = 0;
     int generated_tokens = 0;
+    int spec_drafted = 0;
+    int spec_accepted = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
 };
@@ -93,6 +96,11 @@ public:
 
     // Run single token forward pass at current pos_, advances pos_, returns argmax token id
     int forward_token(int token_id, bool compute_logits = true);
+
+    // Run batched forward pass (1 <= B <= 16).
+    // If logits_all=false: computes argmax only for last token (returns size 1) if compute_logits=true.
+    // If logits_all=true (B <= 4): computes argmax for all B tokens (returns size B).
+    std::vector<int> forward_batch(const int* token_ids, int B, bool compute_logits, bool logits_all = false);
 
     // Full generation loop; calls on_token(tok_id) for each generated token (return false to stop)
     GenerateStats generate(

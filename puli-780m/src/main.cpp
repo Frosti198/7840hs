@@ -20,6 +20,7 @@ static void print_usage() {
         "  --temp F            Temperature (default: 0.0 greedy)\n"
         "  --raw               Print raw output including reasoning channel\n"
         "  --no-graph          Disable static HIP Graph\n"
+        "  --no-spec           Disable 4-gram speculative decoding\n"
         "  --ids CSV           Feed exact comma-separated token IDs (for parity testing)\n"
         "  -i                  Interactive chat mode\n"
         "  --server            Start OpenAI-compatible HTTP server\n"
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f;
     bool raw_out = false;
     bool use_graph = true;
+    bool use_spec = true;
     bool interactive = false;
     bool server_mode = false;
     std::string host = "127.0.0.1";
@@ -59,6 +61,7 @@ int main(int argc, char** argv) {
         else if (a == "--temp" && i + 1 < argc) temp = std::strtof(argv[++i], nullptr);
         else if (a == "--raw") raw_out = true;
         else if (a == "--no-graph") use_graph = false;
+        else if (a == "--no-spec") use_spec = false;
         else if (a == "--ids" && i + 1 < argc) ids_csv = argv[++i];
         else if (a == "-i" || a == "--interactive") interactive = true;
         else if (a == "--server") server_mode = true;
@@ -84,6 +87,7 @@ int main(int argc, char** argv) {
     GenerateParams gp;
     gp.max_tokens = max_tokens;
     gp.temperature = temp;
+    gp.speculative = use_spec;
     const std::string sep = " to=user<|message|>";
 
     auto run_once = [&](const std::vector<int>& input_ids) {
@@ -122,9 +126,10 @@ int main(int argc, char** argv) {
         double prefill_tps = (st.prefill_ms > 0) ? (st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
         double decode_tps  = (st.decode_ms > 0)  ? (st.generated_tokens * 1000.0 / st.decode_ms) : 0.0;
         std::fprintf(stderr,
-            "puli-780m: prompt=%d tok (%.1f ms, %.1f tok/s) | decode=%d tok (%.1f ms, %.2f tok/s)\n",
+            "puli-780m: prompt=%d tok (%.1f ms, %.1f tok/s) | decode=%d tok (%.1f ms, %.2f tok/s) | spec=%d/%d\n",
             st.prompt_tokens, st.prefill_ms, prefill_tps,
-            st.generated_tokens, st.decode_ms, decode_tps);
+            st.generated_tokens, st.decode_ms, decode_tps,
+            st.spec_accepted, st.spec_drafted);
     };
 
     if (!ids_csv.empty()) {
