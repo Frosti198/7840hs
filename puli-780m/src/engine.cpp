@@ -152,10 +152,11 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
         L.mlp_down  = load_ternary("mlp.down_proj", PuliConfig::HIDDEN, PuliConfig::INTER);
 
         // Allocate KV cache:
-        // - sliding layers: ring buffer of 2048 (or h2o_slots if h2o_kv && h2o_slots < 2048)
-        // - full layers: O(1) fixed h2o_slots (e.g. 512 = 6.5 MiB total!) when h2o_kv, else max_ctx
+        // - fp16 mode: linear max_ctx_ for ALL 52 layers (416 MiB @ 8192 ctx) so KV prefix caching
+        //   can rewind to any common prefix without ring-buffer overwrite in sliding layers!
+        // - h2o mode: O(1) fixed h2o_slots
         if (PuliConfig::is_sliding(i)) {
-            cache_cap_[i] = h2o_kv_ ? std::min(PuliConfig::SLIDING_WIN, h2o_slots_) : PuliConfig::SLIDING_WIN;
+            cache_cap_[i] = h2o_kv_ ? std::min(PuliConfig::SLIDING_WIN, h2o_slots_) : max_ctx_;
             d_h2o_scores_[i] = nullptr;
         } else {
             cache_cap_[i] = h2o_kv_ ? h2o_slots_ : max_ctx_;
@@ -225,6 +226,7 @@ bool PuliEngine::load_drafter(const std::string& draft_dir) {
 
 void PuliEngine::reset_kv() {
     pos_ = 0;
+    cached_ids_.clear();
     if (drafter_) drafter_->reset_cache();
     if (h2o_kv_) {
         for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
@@ -277,10 +279,11 @@ void PuliEngine::emit_step_kernels(bool compute_logits, hipStream_t stream) {
         );
 
         // GQA 32:2 Attention + sigmoid(gate) -> d_attn_
+        int swin = sliding ? (h2o_kv_ ? cache_cap_[i] : PuliConfig::SLIDING_WIN) : 0;
         puli_gqa_attn_decode_gated(
             d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
             d_agate_, d_attn_,
-            d_pos_, cache_cap_[i], sliding ? cache_cap_[i] : 0, stream
+            d_pos_, cache_cap_[i], swin, stream
         );
 
         // o_proj -> d_branch_ (RDNA3 PuliBlk128 sudot4!)
@@ -401,9 +404,10 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
             PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_
         );
 
+        int swin = sliding ? (h2o_kv_ ? cache_cap_[i] : PuliConfig::SLIDING_WIN) : 0;
         puli_gqa_attn_causal_batch_gated(
             d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
-            d_agate_, d_attn_, pos_base, B, cache_cap_[i], sliding ? cache_cap_[i] : 0, stream_
+            d_agate_, d_attn_, pos_base, B, cache_cap_[i], swin, stream_
         );
 
         puli_mul_fwht512_q8_batch(d_attn_, L.o_proj.d, d_q8_, PuliConfig::Q_DIM, B, stream_);
@@ -534,15 +538,32 @@ GenerateStats PuliEngine::generate(
     if (prompt_ids.empty()) return st;
     st.prompt_tokens = (int)prompt_ids.size();
 
-    // 1. Batched Prefill (chunks of up to PULI_MAX_BATCH=16 tokens per weight pass!)
+    // 1. Batched Prefill with automatic KV Prefix Caching (FP16 mode, non-drafter)!
     const bool use_dflash = (drafter_ && drafter_->is_loaded() && params.speculative && params.temperature <= 0.0f);
+    size_t keep = 0;
+    if (!h2o_kv_ && !use_dflash && !cached_ids_.empty() && prompt_ids.size() > 1) {
+        size_t max_k = std::min(cached_ids_.size(), prompt_ids.size() - 1);
+        while (keep < max_k && cached_ids_[keep] == prompt_ids[keep]) keep++;
+    }
+    if (keep > 0) {
+        pos_ = (int)keep;
+        cached_ids_.resize(keep);
+        st.cached_tokens = (int)keep;
+    } else {
+        reset_kv();
+        st.cached_tokens = 0;
+    }
+
     auto tp0 = std::chrono::steady_clock::now();
     int tok = -1;
-    size_t idx = 0;
+    size_t idx = keep;
     while (idx < prompt_ids.size()) {
         int chunk = (int)std::min((size_t)PULI_MAX_BATCH, prompt_ids.size() - idx);
         bool is_last = (idx + chunk == prompt_ids.size());
         auto res = forward_batch(prompt_ids.data() + idx, chunk, is_last, false, use_dflash);
+        if (!h2o_kv_ && !use_dflash) {
+            cached_ids_.insert(cached_ids_.end(), prompt_ids.begin() + idx, prompt_ids.begin() + idx + chunk);
+        }
         if (use_dflash) {
             drafter_->ingest_context(d_taps_, chunk);
         }
@@ -677,13 +698,19 @@ GenerateStats PuliEngine::generate(
                         break;
                     }
                 }
+                if (!h2o_kv_) {
+                    cached_ids_.resize(saved_pos);
+                    for (int c = 0; c < 1 + accepted && c < B; ++c) cached_ids_.push_back(batch_ids[c]);
+                }
                 if (stopped) break;
                 continue;
             }
         }
 
-        // Standard fast static HIP Graph single-token decode (10.0 tok/s)
-        tok = forward_token(tok, true);
+        // Standard fast static HIP Graph single-token decode (11.1+ tok/s)
+        int in_tok = tok;
+        tok = forward_token(in_tok, true);
+        if (!h2o_kv_ && !use_dflash) cached_ids_.push_back(in_tok);
         if (params.temperature > 0.0f) tok = sample_from_logits(params, rng);
         if (tok == 200001 || tok == 200008) break;
         history.push_back(tok);

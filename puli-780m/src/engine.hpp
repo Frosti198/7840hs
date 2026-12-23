@@ -78,6 +78,7 @@ struct GenerateParams {
 
 struct GenerateStats {
     int prompt_tokens = 0;
+    int cached_tokens = 0;
     int generated_tokens = 0;
     int spec_drafted = 0;
     int spec_accepted = 0;
@@ -177,5 +178,6 @@ private:
     int* d_argmax_ = nullptr;      // [16]
     float* d_taps_ = nullptr;      // [16, 33280] for DFlash-2 (allocated only when drafter loaded)
     std::unique_ptr<DFlash2Drafter> drafter_;
+    std::vector<int> cached_ids_;  // Tokens currently valid in FP16 KV cache [0 .. pos_-1]
     std::vector<float> h_logits_;
 };

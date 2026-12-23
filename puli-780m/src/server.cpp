@@ -405,7 +405,7 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
         std::vector<int> ids = tok.encode(prompt);
 
         std::lock_guard<std::mutex> lk(eng_mtx);
-        engine.reset_kv();
+        // Do NOT call engine.reset_kv() here — generate() reuses the matching KV prefix automatically!
         GenerateParams gp;
         gp.max_tokens = req.max_tokens;
         gp.temperature = req.temperature;
@@ -543,11 +543,12 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
             send_json(cli, 200, resp.str());
         }
 
-        double ptps = (st.prefill_ms > 0) ? (st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
+        int new_toks = st.prompt_tokens - st.cached_tokens;
+        double ptps = (st.prefill_ms > 0) ? (new_toks * 1000.0 / st.prefill_ms) : 0.0;
         double dtps = (st.decode_ms > 0)  ? (st.generated_tokens * 1000.0 / st.decode_ms) : 0.0;
         std::fprintf(stderr,
-            "puli-780m: req msgs=%zu prompt=%d tok (%.0f ms, %.1f tok/s) gen=%d tok (%.0f ms, %.1f tok/s) aborted=%d\n",
-            req.messages.size(), st.prompt_tokens, st.prefill_ms, ptps,
+            "puli-780m: req msgs=%zu prompt=%d (cached=%d, new=%d in %.0f ms, %.1f tok/s) gen=%d (%.0f ms, %.1f tok/s) aborted=%d\n",
+            req.messages.size(), st.prompt_tokens, st.cached_tokens, new_toks, st.prefill_ms, ptps,
             st.generated_tokens, st.decode_ms, dtps, aborted ? 1 : 0);
         std::fflush(stderr);
         ::close(cli);
