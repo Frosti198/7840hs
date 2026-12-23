@@ -163,6 +163,8 @@ cmsg_buf:         resb 256
 iov_tmp:          resq 2
 msghdr_tmp:       resb 56
 pollfd_tmp:       resb 8
+rep_key:          resd 1
+rep_timeout:      resd 1
 
 section .text
 global asm_menu_main
@@ -331,8 +333,10 @@ asm_menu_main:
 .cfg_ok:
     ; Initial render + attach + commit
     call    render_and_present
+    mov     dword [rep_key], 0
+    mov     dword [rep_timeout], -1
 
-    ; 7. Main event loop (poll on wl_fd, 0% idle CPU)
+    ; 7. Main event loop (poll on wl_fd, 0% idle CPU; timeout active only while key held)
 .main_loop:
     cmp     dword [accepted], 0
     jne     .do_accept
@@ -341,7 +345,7 @@ asm_menu_main:
     cmp     dword [closed_flag], 0
     jne     .exit_cancel
 
-    ; poll(&pollfd_tmp, 1, -1)
+    ; poll(&pollfd_tmp, 1, rep_timeout)
     mov     eax, [wl_fd]
     mov     dword [pollfd_tmp], eax
     mov     word [pollfd_tmp + 4], POLLIN
@@ -349,14 +353,26 @@ asm_menu_main:
     mov     eax, SYS_poll
     lea     rdi, [pollfd_tmp]
     mov     esi, 1
-    mov     edx, -1
+    mov     edx, [rep_timeout]
     syscall
     test    eax, eax
     js      .main_loop
+    jz      .do_repeat
 
     call    wl_recv_and_dispatch
     test    eax, eax
     jle     .exit_cancel
+    jmp     .main_loop
+
+.do_repeat:
+    mov     eax, [rep_key]
+    test    eax, eax
+    jz      .rep_stop
+    mov     dword [rep_timeout], 55         ; ~18 steps/sec (medium smooth speed)
+    call    handle_key
+    jmp     .main_loop
+.rep_stop:
+    mov     dword [rep_timeout], -1
     jmp     .main_loop
 
 .do_accept:
@@ -1233,15 +1249,39 @@ wl_dispatch_one:
     ret
 
 .chk_kb:
-    ; wl_keyboard (ID_KEYBOARD) -> key (op 3): serial(+8), time(+12), key(+16), state(+20)
+    ; wl_keyboard (ID_KEYBOARD): leave (op 2) or key (op 3): serial(+8), time(+12), key(+16), state(+20)
     cmp     edi, ID_KEYBOARD
     jne     .done
+    cmp     r14d, 2                 ; wl_keyboard.leave -> stop any active repeat
+    je      .kb_stop_rep
     cmp     r14d, 3
     jne     .done
+    mov     eax, dword [rbx + 16]   ; evdev keycode
+    cmp     dword [rbx + 20], 0     ; state == WL_KEYBOARD_KEY_STATE_RELEASED
+    je      .kb_released
     cmp     dword [rbx + 20], 1     ; state == WL_KEYBOARD_KEY_STATE_PRESSED
     jne     .done
-    mov     eax, dword [rbx + 16]   ; evdev keycode
+    ; Arm repeat for navigation/backspace keys (Down=108, Up=103, Backspace=14)
+    cmp     eax, 108
+    je      .kb_arm_rep
+    cmp     eax, 103
+    je      .kb_arm_rep
+    cmp     eax, 14
+    je      .kb_arm_rep
+    mov     dword [rep_key], 0
+    mov     dword [rep_timeout], -1
     jmp     handle_key
+.kb_arm_rep:
+    mov     [rep_key], eax
+    mov     dword [rep_timeout], 250        ; 250ms initial hold delay
+    jmp     handle_key
+.kb_released:
+    cmp     eax, [rep_key]
+    jne     .done
+.kb_stop_rep:
+    mov     dword [rep_key], 0
+    mov     dword [rep_timeout], -1
+    ret
 
 .done:
     ret
