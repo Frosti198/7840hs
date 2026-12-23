@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <hip/hip_runtime.h>
@@ -8,6 +9,7 @@
 #include <hip/hip_bfloat16.h>
 
 #include "kernels_puli.hpp"
+#include "dflash2.hpp"
 
 struct PuliConfig {
     static constexpr int HIDDEN      = 6656;
@@ -32,11 +34,10 @@ struct PuliConfig {
 };
 
 struct TernaryMat {
-    uint32_t* q2 = nullptr;   // 2-bit bit-interleaved [M, K/16] for RDNA3 sudot4!
-    uint8_t*  s  = nullptr;
-    uint8_t*  g  = nullptr;
-    __half*   r  = nullptr;
-    __half*   d  = nullptr;
+    PuliBlk128* blk = nullptr; // 28-byte 5-trit + embedded gain [M, K/128] (-1.22 GiB!)
+    uint8_t*    s   = nullptr;
+    __half*     r   = nullptr;
+    __half*     d   = nullptr;
     int M = 0, K = 0;
 };
 
@@ -71,7 +72,8 @@ struct GenerateParams {
     float top_p = 0.95f;
     int top_k = 64;
     uint64_t seed = 42;
-    bool speculative = true;   // 4-gram prompt lookup + batched verify (M=4)
+    bool speculative = true;   // 4-gram prompt lookup or DFlash-2 speculative decoding
+    int draft_len = 3;         // DFlash-2 draft tokens per step (1..15)
 };
 
 struct GenerateStats {
@@ -92,6 +94,7 @@ public:
     PuliEngine& operator=(const PuliEngine&) = delete;
 
     bool load(const std::string& model_dir, int max_ctx = 8192, bool use_graph = true, bool h2o_kv = false, int h2o_slots = 512);
+    bool load_drafter(const std::string& draft_dir);
     void reset_kv();
 
     // Run single token forward pass at current pos_, advances pos_, returns argmax token id
@@ -99,8 +102,9 @@ public:
 
     // Run batched forward pass (1 <= B <= 16).
     // If logits_all=false: computes argmax only for last token (returns size 1) if compute_logits=true.
-    // If logits_all=true (B <= 4): computes argmax for all B tokens (returns size B).
-    std::vector<int> forward_batch(const int* token_ids, int B, bool compute_logits, bool logits_all = false);
+    // If logits_all=true: computes argmax for all B tokens (returns size B).
+    // If capture_taps=true: captures target hidden states at layers {1,13,25,37,49} into d_taps_.
+    std::vector<int> forward_batch(const int* token_ids, int B, bool compute_logits, bool logits_all = false, bool capture_taps = false);
 
     // Full generation loop; calls on_token(tok_id) for each generated token (return false to stop)
     GenerateStats generate(
@@ -168,8 +172,10 @@ private:
     float* d_mup_ = nullptr;       // [19968]
     float* d_logits_ = nullptr;    // [202048]
 
-    int* d_token_ = nullptr;       // [1]
+    int* d_token_ = nullptr;       // [16]
     int* d_pos_ = nullptr;         // [1]
-    int* d_argmax_ = nullptr;      // [1]
+    int* d_argmax_ = nullptr;      // [16]
+    float* d_taps_ = nullptr;      // [16, 33280] for DFlash-2 (allocated only when drafter loaded)
+    std::unique_ptr<DFlash2Drafter> drafter_;
     std::vector<float> h_logits_;
 };

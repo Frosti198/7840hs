@@ -12,6 +12,8 @@ static void print_usage() {
     std::fprintf(stderr,
         "Usage: puli-780m [options] [prompt]\n"
         "  --model-dir DIR     Model directory (default: /home/erolox/models/Loyal-Puli-30B)\n"
+        "  --draft DIR         DFlash-2 draft model directory (enables neural speculative decode)\n"
+        "  --draft-len N       DFlash-2 draft tokens per verify step 1..15 (default: 3)\n"
         "  --max-tokens N      Max generated tokens (default: 256)\n"
         "  --ctx N             Max global KV context for fp16 mode (default: 8192)\n"
         "  --kv MODE           KV mode: fp16 (lossless) | h2o (O(1) constant ~7-13 MiB)\n"
@@ -31,6 +33,8 @@ static void print_usage() {
 
 int main(int argc, char** argv) {
     std::string model_dir = "/home/erolox/models/Loyal-Puli-30B";
+    std::string draft_dir;
+    int draft_len = 3;
     int max_tokens = 256;
     int max_ctx = 8192;
     bool h2o_kv = false;
@@ -50,6 +54,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--draft" && i + 1 < argc) draft_dir = argv[++i];
+        else if (a == "--draft-len" && i + 1 < argc) draft_len = std::atoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
         else if (a == "--kv" && i + 1 < argc) {
@@ -79,6 +85,9 @@ int main(int argc, char** argv) {
 
     PuliEngine engine;
     if (!engine.load(model_dir, max_ctx, use_graph, h2o_kv, h2o_slots)) return 1;
+    if (!draft_dir.empty()) {
+        if (!engine.load_drafter(draft_dir)) return 1;
+    }
 
     if (server_mode) {
         return run_openai_server(engine, tok, host, port);
@@ -88,6 +97,7 @@ int main(int argc, char** argv) {
     gp.max_tokens = max_tokens;
     gp.temperature = temp;
     gp.speculative = use_spec;
+    gp.draft_len = draft_len;
     const std::string sep = " to=user<|message|>";
 
     auto run_once = [&](const std::vector<int>& input_ids) {

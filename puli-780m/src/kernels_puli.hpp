@@ -12,13 +12,20 @@ struct alignas(8) Q8Blk16 {
     int32_t isum;   // sum of all 16 int8 values (for exact {0,1,2} -> {-1,0,+1} bias correction)
 };
 
-// Initialize constant LUT tables on GPU (TRIT_LUT[243][5], EXP2_LUT[256], GAIN_LUT[4])
+// 28-byte aligned 5-trit + embedded gain block for 128 weights (-1.22 GiB VRAM!)
+// w[0..3]: 80 trits (sub 0..4), w[4..5]: 40 trits (80..119), w[6]: lo16=8 trits (120..127) | hi16=g16
+struct PuliBlk128 {
+    uint32_t w[7];
+};
+
+// Initialize constant LUT tables on GPU
 void puli_init_luts();
 
-// One-time GPU repack: 5-trit/byte q[ceil(M*K/5)] -> 2-bit bit-interleaved uint32_t q2[M * (K/16)]
-void puli_repack_ternary_5to2(
+// One-time GPU repack: 5-trit/byte q5 + g -> 28-byte PuliBlk128[M * (K/128)]
+void puli_repack_ternary_5toblk128(
     const uint8_t* d_q5,
-    uint32_t*      d_q2,
+    const uint8_t* d_g,
+    PuliBlk128*    d_blk,
     int M, int K,
     hipStream_t stream
 );
@@ -82,14 +89,13 @@ void puli_mul_fwht512_q8(
     hipStream_t stream
 );
 
-// Ultra-fast RDNA 3 sudot4 Ternary GEMV (0-LDS, 2 rows/warp): y[M] = W_q2 @ x_q8
+// Ultra-fast RDNA 3 sudot4 Ternary GEMV (5-trit PuliBlk128, 0-LDS, 2 rows/warp)
 void puli_gemv_ternary_sdot4(
-    const uint32_t* d_q2,
-    const uint8_t*  d_s,
-    const uint8_t*  d_g,
-    const __half*   d_r,
-    const Q8Blk16*  d_x_q8,
-    float*          d_y,
+    const PuliBlk128* d_blk,
+    const uint8_t*    d_s,
+    const __half*     d_r,
+    const Q8Blk16*    d_x_q8,
+    float*            d_y,
     int M, int K,
     hipStream_t stream
 );
@@ -172,6 +178,11 @@ void puli_embed_tokens_batch_f32(
     const int* d_tokens, int B, float* d_out, float rms_eps, hipStream_t stream
 );
 
+void puli_embed_tokens_batch_raw_f32(
+    const uint8_t* d_emb_q, const __half* d_emb_s, const __half* d_emb_d,
+    const int* d_tokens, int B, float* d_out, hipStream_t stream
+);
+
 void puli_centered_rmsnorm_batch_f32(
     const float* d_in, const hip_bfloat16* d_w, float* d_out, int dim, int B, float eps, hipStream_t stream
 );
@@ -192,9 +203,9 @@ void puli_mul_fwht512_f32_batch(
     const float* d_x, const __half* d_d, float* d_out, int dim, int B, hipStream_t stream
 );
 
-// Read 6.24 GB weights ONCE for all B tokens! (8-12x faster prefill & speculative verify)
+// Read 5.46 GB PuliBlk128 weights ONCE for all B tokens!
 void puli_gemm_ternary_sdot4_batch(
-    const uint32_t* d_q2, const uint8_t* d_s, const uint8_t* d_g, const __half* d_r,
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
     const Q8Blk16* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
 );
 

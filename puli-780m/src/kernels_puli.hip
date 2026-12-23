@@ -60,47 +60,172 @@ __device__ __forceinline__ int32_t rdna3_sudot4(int32_t a_u8x4, int32_t b_i8x4, 
     return __builtin_amdgcn_sudot4(false, a_u8x4, true, b_i8x4, c, false);
 }
 
-// =============================================================================
-// One-time GPU repack: 5-trit/byte -> 2-bit bit-interleaved uint32_t (16 trits/word)
-// Bit layout in uint32_t w for 16 trits t[0..15] in {0,1,2}:
-//   group g (0..3) at bit shift (g*2) of each byte b (0..3):
-//     t[g*4 + b] placed at bit (b*8 + g*2)
-// Extraction in GEMV:
-//   g0 = (w     ) & 0x03030303u  -> 4 trits t[0..3]  in 4 bytes!
-//   g1 = (w >> 2) & 0x03030303u  -> 4 trits t[4..7]  in 4 bytes!
-//   g2 = (w >> 4) & 0x03030303u  -> 4 trits t[8..11] in 4 bytes!
-//   g3 = (w >> 6) & 0x03030303u  -> 4 trits t[12..15] in 4 bytes!
-// =============================================================================
-__global__ void k_repack_ternary_5to2(
-    const uint8_t* __restrict__ q5,
-    uint32_t*      __restrict__ q2,
-    int M, int K
-) {
-    uint64_t blk16 = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t total_blk16 = (uint64_t)M * (uint64_t)(K >> 4);
-    if (blk16 >= total_blk16) return;
-
-    uint64_t base_i = blk16 << 4;
-    uint32_t w = 0;
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            uint64_t idx = base_i + g * 4 + b;
-            uint8_t byte_val = q5[idx / 5];
-            uint32_t tr = c_trit_u_lut[byte_val][idx % 5];
-            w |= (tr << (b * 8 + g * 2));
-        }
-    }
-    q2[blk16] = w;
+__device__ __forceinline__ void puli_split_lanes(uint32_t packed, uint32_t& vlo, uint32_t& vhi) {
+    vlo = (packed & 0x000000FFu) | ((packed & 0x0000FF00u) << 8);
+    vhi = ((packed >> 16) & 0x000000FFu) | ((packed >> 8) & 0x00FF0000u);
 }
 
-void puli_repack_ternary_5to2(
-    const uint8_t* d_q5, uint32_t* d_q2, int M, int K, hipStream_t stream
+__device__ __forceinline__ int32_t puli_trit_step_u8x4(uint32_t& vlo, uint32_t& vhi) {
+    const uint32_t wlo = vlo * 3u;
+    const uint32_t whi = vhi * 3u;
+    vlo = wlo & 0x00FF00FFu;
+    vhi = whi & 0x00FF00FFu;
+    return static_cast<int32_t>(__builtin_amdgcn_perm(whi, wlo, 0x07050301u));
+}
+
+// =============================================================================
+// One-time GPU repack: 5-trit/byte q5 + g -> 28-byte PuliBlk128 (mul3 + perm layout!)
+// =============================================================================
+__global__ void k_repack_ternary_5toblk128(
+    const uint8_t* __restrict__ q5,
+    const uint8_t* __restrict__ g_in,
+    PuliBlk128*    __restrict__ out_blk,
+    int M, int K
 ) {
-    uint64_t total_blk16 = (uint64_t)M * (uint64_t)(K >> 4);
-    uint64_t blocks = (total_blk16 + 255) / 256;
-    k_repack_ternary_5to2<<<(unsigned)blocks, 256, 0, stream>>>(d_q5, d_q2, M, K);
+    uint64_t b128_idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total_b128 = (uint64_t)M * (uint64_t)(K >> 7);
+    if (b128_idx >= total_b128) return;
+
+    uint64_t base_i = b128_idx << 7;
+    auto get_trit = [&](int local_idx) -> uint32_t {
+        uint64_t idx = base_i + local_idx;
+        return (uint32_t)c_trit_u_lut[q5[idx / 5]][idx % 5];
+    };
+    auto enc5 = [&](uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4) -> uint8_t {
+        uint32_t val = t0 * 81u + t1 * 27u + t2 * 9u + t3 * 3u + t4;
+        return (uint8_t)((val * 256u + 242u) / 243u);
+    };
+    auto enc4 = [&](uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) -> uint8_t {
+        uint32_t val = t0 * 27u + t1 * 9u + t2 * 3u + t3;
+        return (uint8_t)((val * 256u + 80u) / 81u);
+    };
+
+    PuliBlk128 blk;
+    // w[0..3]: 4 groups x 4 bytes -> elements 0..79 (5 steps of 16 -> sub 0..4)
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t word = 0;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            uint8_t enc = enc5(
+                get_trit(0 * 16 + g * 4 + b),
+                get_trit(1 * 16 + g * 4 + b),
+                get_trit(2 * 16 + g * 4 + b),
+                get_trit(3 * 16 + g * 4 + b),
+                get_trit(4 * 16 + g * 4 + b)
+            );
+            word |= ((uint32_t)enc << (b * 8));
+        }
+        blk.w[g] = word;
+    }
+
+    // w[4..5]: 2 groups x 4 bytes -> elements 80..119 (5 steps of 8)
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t word = 0;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            uint8_t enc = enc5(
+                get_trit(80 + 0 * 8 + g * 4 + b),
+                get_trit(80 + 1 * 8 + g * 4 + b),
+                get_trit(80 + 2 * 8 + g * 4 + b),
+                get_trit(80 + 3 * 8 + g * 4 + b),
+                get_trit(80 + 4 * 8 + g * 4 + b)
+            );
+            word |= ((uint32_t)enc << (b * 8));
+        }
+        blk.w[4 + g] = word;
+    }
+
+    // w[6]: lo16 = 2 bytes of 4 trits -> elements 120..127
+    // b0 encodes (120, 122, 124, 126), b1 encodes (121, 123, 125, 127)
+    // step0 -> (120,121), step1 -> (122,123) => perm -> (120,121,122,123)
+    // step2 -> (124,125), step3 -> (126,127) => perm -> (124,125,126,127)
+    uint8_t qh0 = enc4(get_trit(120), get_trit(122), get_trit(124), get_trit(126));
+    uint8_t qh1 = enc4(get_trit(121), get_trit(123), get_trit(125), get_trit(127));
+
+    // hi16 = 16-bit gain g16 from g_in[b128_idx * 2 .. +1]
+    uint32_t g16 = (uint32_t)g_in[b128_idx * 2] | ((uint32_t)g_in[b128_idx * 2 + 1] << 8);
+    blk.w[6] = (uint32_t)qh0 | ((uint32_t)qh1 << 8) | (g16 << 16);
+
+    out_blk[b128_idx] = blk;
+}
+
+void puli_repack_ternary_5toblk128(
+    const uint8_t* d_q5, const uint8_t* d_g, PuliBlk128* d_blk,
+    int M, int K, hipStream_t stream
+) {
+    uint64_t total_b128 = (uint64_t)M * (uint64_t)(K >> 7);
+    uint64_t blocks = (total_b128 + 255) / 256;
+    k_repack_ternary_5toblk128<<<(unsigned)blocks, 256, 0, stream>>>(d_q5, d_g, d_blk, M, K);
+}
+
+// Helper: dot product of 1 PuliBlk128 (128 weights) with 8 Q8Blk16 (xb[0..7])
+__device__ __forceinline__ float puli_dot_blk128(const PuliBlk128& blk, const Q8Blk16* __restrict__ xb) {
+    const uint32_t g16 = blk.w[6] >> 16;
+    float acc = 0.0f;
+
+    // Part 1: w[0..3] -> 5 steps -> sub 0..4 (elements 0..79)
+    uint32_t vlo[4], vhi[4];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) puli_split_lanes(blk.w[g], vlo[g], vhi[g]);
+
+    #pragma unroll
+    for (int sub = 0; sub < 5; ++sub) {
+        const Q8Blk16 x = xb[sub];
+        int32_t sumi = 0;
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[0], vhi[0]), x.q[0], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[1], vhi[1]), x.q[1], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[2], vhi[2]), x.q[2], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[3], vhi[3]), x.q[3], sumi);
+        acc = __builtin_fmaf(c_gain_lut[(g16 >> (sub * 2)) & 3u] * x.d, (float)(sumi - x.isum), acc);
+    }
+
+    // Part 2: w[4..5] -> 5 steps -> elements 80..119 (sub 5, sub 6, half of sub 7)
+    puli_split_lanes(blk.w[4], vlo[0], vhi[0]);
+    puli_split_lanes(blk.w[5], vlo[1], vhi[1]);
+
+    // sub 5 (elements 80..95)
+    {
+        const Q8Blk16 x = xb[5];
+        int32_t sumi = 0;
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[0], vhi[0]), x.q[0], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[1], vhi[1]), x.q[1], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[0], vhi[0]), x.q[2], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[1], vhi[1]), x.q[3], sumi);
+        acc = __builtin_fmaf(c_gain_lut[(g16 >> 10) & 3u] * x.d, (float)(sumi - x.isum), acc);
+    }
+    // sub 6 (elements 96..111)
+    {
+        const Q8Blk16 x = xb[6];
+        int32_t sumi = 0;
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[0], vhi[0]), x.q[0], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[1], vhi[1]), x.q[1], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[0], vhi[0]), x.q[2], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[1], vhi[1]), x.q[3], sumi);
+        acc = __builtin_fmaf(c_gain_lut[(g16 >> 12) & 3u] * x.d, (float)(sumi - x.isum), acc);
+    }
+    // sub 7 (elements 112..119 from w[4..5] step 4 + elements 120..127 from w[6] lo16)
+    {
+        const Q8Blk16 x = xb[7];
+        int32_t sumi = 0;
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[0], vhi[0]), x.q[0], sumi);
+        sumi = rdna3_sudot4(puli_trit_step_u8x4(vlo[1], vhi[1]), x.q[1], sumi);
+
+        uint32_t v = (blk.w[6] & 0x000000FFu) | ((blk.w[6] & 0x0000FF00u) << 8);
+        uint32_t s0 = v * 3u; v = s0 & 0x00FF00FFu;
+        uint32_t s1 = v * 3u; v = s1 & 0x00FF00FFu;
+        int32_t q30 = static_cast<int32_t>(__builtin_amdgcn_perm(s1, s0, 0x07050301u));
+        sumi = rdna3_sudot4(q30, x.q[2], sumi);
+
+        uint32_t s2 = v * 3u; v = s2 & 0x00FF00FFu;
+        uint32_t s3 = v * 3u;
+        int32_t q31 = static_cast<int32_t>(__builtin_amdgcn_perm(s3, s2, 0x07050301u));
+        sumi = rdna3_sudot4(q31, x.q[3], sumi);
+
+        acc = __builtin_fmaf(c_gain_lut[(g16 >> 14) & 3u] * x.d, (float)(sumi - x.isum), acc);
+    }
+    return acc;
 }
 
 // =============================================================================
@@ -338,78 +463,37 @@ void puli_mul_fwht512_q8(
 }
 
 // =============================================================================
-// Ultra-fast RDNA 3 sudot4 Ternary GEMV (Pass 3: 0-LDS, 2 rows/warp = 16 rows/block!)
-// x_q8 (10-30 KiB) stays hot in RDNA 3 L1/L2 cache; 0 LDS unlocks max CU occupancy!
+// Ultra-fast RDNA 3 sudot4 Ternary GEMV (Pass 5A: 28-byte PuliBlk128, 0-LDS, 2 rows/warp)
 // =============================================================================
 __global__ void k_gemv_ternary_sdot4(
-    const uint32_t* __restrict__ q2,
-    const uint8_t*  __restrict__ s,
-    const uint8_t*  __restrict__ g,
-    const __half*   __restrict__ r,
-    const Q8Blk16*  __restrict__ x_q8,
-    float*          __restrict__ y,
+    const PuliBlk128* __restrict__ blk_arr,
+    const uint8_t*    __restrict__ s,
+    const __half*     __restrict__ r,
+    const Q8Blk16*    __restrict__ x_q8,
+    float*            __restrict__ y,
     int M, int K
 ) {
-    const int wid  = threadIdx.x >> 5;   // 0..7
-    const int lane = threadIdx.x & 31;   // 0..31
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 8 + wid) * 2;
     if (row0 >= M) return;
     const int row1 = (row0 + 1 < M) ? (row0 + 1) : row0;
 
-    const int n_blk16  = K >> 4;
     const int n_blk128 = K >> 7;
-    const int n_blk64  = K >> 6;
-
-    const uint4*    q2_0 = reinterpret_cast<const uint4*>(q2 + (size_t)row0 * n_blk16);
-    const uint4*    q2_1 = reinterpret_cast<const uint4*>(q2 + (size_t)row1 * n_blk16);
-    const uint8_t*  s_0  = s + (size_t)row0 * n_blk128;
-    const uint8_t*  s_1  = s + (size_t)row1 * n_blk128;
-    const uint16_t* g_0  = reinterpret_cast<const uint16_t*>(g + (size_t)row0 * n_blk64);
-    const uint16_t* g_1  = reinterpret_cast<const uint16_t*>(g + (size_t)row1 * n_blk64);
+    const PuliBlk128* b_0 = blk_arr + (size_t)row0 * n_blk128;
+    const PuliBlk128* b_1 = blk_arr + (size_t)row1 * n_blk128;
+    const uint8_t*    s_0 = s + (size_t)row0 * n_blk128;
+    const uint8_t*    s_1 = s + (size_t)row1 * n_blk128;
 
     float total0 = 0.0f;
     float total1 = 0.0f;
 
     for (int b128 = lane; b128 < n_blk128; b128 += 32) {
-        const uint4 w0_lo = q2_0[b128 * 2 + 0];
-        const uint4 w0_hi = q2_0[b128 * 2 + 1];
-        const uint4 w1_lo = q2_1[b128 * 2 + 0];
-        const uint4 w1_hi = q2_1[b128 * 2 + 1];
-
-        const float sc0   = c_exp2_lut[s_0[b128]];
-        const float sc1   = c_exp2_lut[s_1[b128]];
-        const uint32_t g16_0 = (uint32_t)g_0[b128];
-        const uint32_t g16_1 = (uint32_t)g_1[b128];
-
-        const uint32_t words0[8] = { w0_lo.x, w0_lo.y, w0_lo.z, w0_lo.w, w0_hi.x, w0_hi.y, w0_hi.z, w0_hi.w };
-        const uint32_t words1[8] = { w1_lo.x, w1_lo.y, w1_lo.z, w1_lo.w, w1_hi.x, w1_hi.y, w1_hi.z, w1_hi.w };
-
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        const int base_b16 = b128 << 3;
-
-        #pragma unroll
-        for (int sub = 0; sub < 8; ++sub) {
-            const Q8Blk16 xb = x_q8[base_b16 + sub];
-            const uint32_t u0 = words0[sub];
-            const uint32_t u1 = words1[sub];
-
-            int32_t s0 = 0, s1 = 0;
-            s0 = rdna3_sudot4((int32_t)((u0     ) & 0x03030303u), xb.q[0], s0);
-            s0 = rdna3_sudot4((int32_t)((u0 >> 2) & 0x03030303u), xb.q[1], s0);
-            s0 = rdna3_sudot4((int32_t)((u0 >> 4) & 0x03030303u), xb.q[2], s0);
-            s0 = rdna3_sudot4((int32_t)((u0 >> 6) & 0x03030303u), xb.q[3], s0);
-
-            s1 = rdna3_sudot4((int32_t)((u1     ) & 0x03030303u), xb.q[0], s1);
-            s1 = rdna3_sudot4((int32_t)((u1 >> 2) & 0x03030303u), xb.q[1], s1);
-            s1 = rdna3_sudot4((int32_t)((u1 >> 4) & 0x03030303u), xb.q[2], s1);
-            s1 = rdna3_sudot4((int32_t)((u1 >> 6) & 0x03030303u), xb.q[3], s1);
-
-            acc0 = __builtin_fmaf(c_gain_lut[(g16_0 >> (sub * 2)) & 3u] * xb.d, (float)(s0 - xb.isum), acc0);
-            acc1 = __builtin_fmaf(c_gain_lut[(g16_1 >> (sub * 2)) & 3u] * xb.d, (float)(s1 - xb.isum), acc1);
-        }
-        total0 = __builtin_fmaf(acc0, sc0, total0);
-        total1 = __builtin_fmaf(acc1, sc1, total1);
+        const Q8Blk16* xb = x_q8 + (b128 << 3);
+        const PuliBlk128 blk0 = b_0[b128];
+        const PuliBlk128 blk1 = b_1[b128];
+        total0 = __builtin_fmaf(puli_dot_blk128(blk0, xb), c_exp2_lut[s_0[b128]], total0);
+        total1 = __builtin_fmaf(puli_dot_blk128(blk1, xb), c_exp2_lut[s_1[b128]], total1);
     }
 
     total0 = warp_reduce_sum(total0);
@@ -421,11 +505,11 @@ __global__ void k_gemv_ternary_sdot4(
 }
 
 void puli_gemv_ternary_sdot4(
-    const uint32_t* d_q2, const uint8_t* d_s, const uint8_t* d_g, const __half* d_r,
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
     const Q8Blk16* d_x_q8, float* d_y, int M, int K, hipStream_t stream
 ) {
     int blocks = (M + 15) / 16;
-    k_gemv_ternary_sdot4<<<blocks, 256, 0, stream>>>(d_q2, d_s, d_g, d_r, d_x_q8, d_y, M, K);
+    k_gemv_ternary_sdot4<<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K);
 }
 
 // =============================================================================
@@ -847,9 +931,11 @@ __global__ void k_embed_tokens_batch(
         __syncthreads();
     }
 
-    float total_sq = block_reduce_sum(sum_sq, s_red);
-    float inv_rms = rsqrtf(total_sq / 6656.0f + rms_eps);
-    for (int idx = tid; idx < 6656; idx += 256) out_b[idx] *= inv_rms;
+    if (rms_eps >= 0.0f) {
+        float total_sq = block_reduce_sum(sum_sq, s_red);
+        float inv_rms = rsqrtf(total_sq / 6656.0f + rms_eps);
+        for (int idx = tid; idx < 6656; idx += 256) out_b[idx] *= inv_rms;
+    }
 }
 
 void puli_embed_tokens_batch_f32(
@@ -857,6 +943,13 @@ void puli_embed_tokens_batch_f32(
     const int* d_tokens, int B, float* d_out, float rms_eps, hipStream_t stream
 ) {
     k_embed_tokens_batch<<<B, 256, 0, stream>>>(d_emb_q, d_emb_s, d_emb_d, d_tokens, d_out, rms_eps);
+}
+
+void puli_embed_tokens_batch_raw_f32(
+    const uint8_t* d_emb_q, const __half* d_emb_s, const __half* d_emb_d,
+    const int* d_tokens, int B, float* d_out, hipStream_t stream
+) {
+    k_embed_tokens_batch<<<B, 256, 0, stream>>>(d_emb_q, d_emb_s, d_emb_d, d_tokens, d_out, -1.0f);
 }
 
 template <bool CENTERED>
@@ -918,7 +1011,7 @@ void puli_centered_rmsnorm_res_add_batch_f32(
 
 __global__ void k_mul_fwht512_q8_batch(
     const float* __restrict__ x, const __half* __restrict__ d,
-    Q8Blk16* __restrict__ out_q8, int dim
+    Q8Blk16* __restrict__ out_q8, int dim, int B
 ) {
     __shared__ float s[512];
     int ch = blockIdx.x;
@@ -953,6 +1046,7 @@ __global__ void k_mul_fwht512_q8_batch(
             blk.q[g] = (int32_t)packed;
         }
         blk.isum = isum;
+        // [B][n_blk16] layout for contiguous 8-block LDS loads per token
         out_q8[(size_t)b * (dim >> 4) + ch * 32 + tid] = blk;
     }
 }
@@ -961,7 +1055,7 @@ void puli_mul_fwht512_q8_batch(
     const float* d_x, const __half* d_d, Q8Blk16* d_q8_out, int dim, int B, hipStream_t stream
 ) {
     dim3 grid(dim / 512, B);
-    k_mul_fwht512_q8_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_q8_out, dim);
+    k_mul_fwht512_q8_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_q8_out, dim, B);
 }
 
 __global__ void k_mul_fwht512_f32_batch(
@@ -990,15 +1084,14 @@ void puli_mul_fwht512_f32_batch(
     k_mul_fwht512_f32_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_out, dim);
 }
 
-// Batched Ternary GEMM: reads each weight ONCE for all B tokens! (B <= 16)
+// Batched Ternary GEMM: reads each 28-byte PuliBlk128 ONCE for all B tokens!
 template <int MAX_B>
 __global__ void k_gemm_ternary_sdot4_batch(
-    const uint32_t* __restrict__ q2,
-    const uint8_t*  __restrict__ s,
-    const uint8_t*  __restrict__ g,
-    const __half*   __restrict__ r,
-    const Q8Blk16*  __restrict__ x_q8,
-    float*          __restrict__ y,
+    const PuliBlk128* __restrict__ blk_arr,
+    const uint8_t*    __restrict__ s,
+    const __half*     __restrict__ r,
+    const Q8Blk16*    __restrict__ x_q8,
+    float*            __restrict__ y,
     int M, int K, int B
 ) {
     const int wid  = threadIdx.x >> 5;
@@ -1008,43 +1101,20 @@ __global__ void k_gemm_ternary_sdot4_batch(
 
     const int n_blk16  = K >> 4;
     const int n_blk128 = K >> 7;
-    const int n_blk64  = K >> 6;
-
-    const uint4*    q2_v4 = reinterpret_cast<const uint4*>(q2 + (size_t)row * n_blk16);
-    const uint8_t*  s_row = s + (size_t)row * n_blk128;
-    const uint16_t* g_u16 = reinterpret_cast<const uint16_t*>(g + (size_t)row * n_blk64);
+    const PuliBlk128* b_row = blk_arr + (size_t)row * n_blk128;
+    const uint8_t*    s_row = s + (size_t)row * n_blk128;
 
     float total[MAX_B];
     #pragma unroll
     for (int b = 0; b < MAX_B; ++b) total[b] = 0.0f;
 
     for (int b128 = lane; b128 < n_blk128; b128 += 32) {
-        const uint4 w_lo = q2_v4[b128 * 2 + 0];
-        const uint4 w_hi = q2_v4[b128 * 2 + 1];
-        const float sc   = c_exp2_lut[s_row[b128]];
-        const uint32_t g16 = (uint32_t)g_u16[b128];
-
-        const uint32_t words[8] = {
-            w_lo.x, w_lo.y, w_lo.z, w_lo.w,
-            w_hi.x, w_hi.y, w_hi.z, w_hi.w
-        };
+        const PuliBlk128 blk = b_row[b128];
+        const float sc = c_exp2_lut[s_row[b128]];
         const int base_b16 = b128 << 3;
-
         for (int b = 0; b < B; ++b) {
-            const Q8Blk16* xb_row = x_q8 + (size_t)b * n_blk16 + base_b16;
-            float acc = 0.0f;
-            #pragma unroll
-            for (int sub = 0; sub < 8; ++sub) {
-                const uint32_t u = words[sub];
-                const Q8Blk16 xb = xb_row[sub];
-                int32_t sumi = 0;
-                sumi = rdna3_sudot4((int32_t)((u     ) & 0x03030303u), xb.q[0], sumi);
-                sumi = rdna3_sudot4((int32_t)((u >> 2) & 0x03030303u), xb.q[1], sumi);
-                sumi = rdna3_sudot4((int32_t)((u >> 4) & 0x03030303u), xb.q[2], sumi);
-                sumi = rdna3_sudot4((int32_t)((u >> 6) & 0x03030303u), xb.q[3], sumi);
-                acc = __builtin_fmaf(c_gain_lut[(g16 >> (sub * 2)) & 3u] * xb.d, (float)(sumi - xb.isum), acc);
-            }
-            total[b] = __builtin_fmaf(acc, sc, total[b]);
+            const Q8Blk16* xb = x_q8 + (size_t)b * n_blk16 + base_b16;
+            total[b] = __builtin_fmaf(puli_dot_blk128(blk, xb), sc, total[b]);
         }
     }
 
@@ -1056,72 +1126,113 @@ __global__ void k_gemm_ternary_sdot4_batch(
 }
 
 void puli_gemm_ternary_sdot4_batch(
-    const uint32_t* d_q2, const uint8_t* d_s, const uint8_t* d_g, const __half* d_r,
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
     const Q8Blk16* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
 ) {
     if (B == 1) {
-        puli_gemv_ternary_sdot4(d_q2, d_s, d_g, d_r, d_x_q8, d_y, M, K, stream);
+        puli_gemv_ternary_sdot4(d_blk, d_s, d_r, d_x_q8, d_y, M, K, stream);
         return;
     }
     int blocks = (M + 7) / 8;
     if (B <= 4) {
-        k_gemm_ternary_sdot4_batch<4><<<blocks, 256, 0, stream>>>(d_q2, d_s, d_g, d_r, d_x_q8, d_y, M, K, B);
+        k_gemm_ternary_sdot4_batch<4><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
     } else {
-        k_gemm_ternary_sdot4_batch<PULI_MAX_BATCH><<<blocks, 256, 0, stream>>>(d_q2, d_s, d_g, d_r, d_x_q8, d_y, M, K, B);
+        k_gemm_ternary_sdot4_batch<PULI_MAX_BATCH><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
     }
 }
 
+// LDS-tiled 16-row/block Batched Quad4 GEMM (3 KiB/token in LDS, 16x less x_q8 L2 traffic!)
 template <int MAX_B>
-__global__ void k_gemm_quad4_sdot4_batch(
+__global__ void k_gemm_quad4_sdot4_batch_lds(
     const uint8_t* __restrict__ q,
     const __half*  __restrict__ s,
     const Q8Blk16* __restrict__ x_q8,
     float*         __restrict__ y,
     int M, int K, int B
 ) {
-    const int wid  = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 8 + wid;
-    if (row >= M) return;
+    __shared__ Q8Blk16 s_x[MAX_B][128];
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (blockIdx.x * 8 + wid) * 2;
+    const int row1 = (row0 + 1 < M) ? (row0 + 1) : row0;
 
     const int n_blk16    = K >> 4;
     const int n_blocks64 = K >> 6;
-    const uint4*  q_v4 = reinterpret_cast<const uint4*>(q + (size_t)row * (K >> 1));
-    const __half* s_r  = s + (size_t)row * n_blocks64;
+    const uint4*  q0_v4 = (row0 < M) ? reinterpret_cast<const uint4*>(q + (size_t)row0 * (K >> 1)) : nullptr;
+    const uint4*  q1_v4 = (row0 < M) ? reinterpret_cast<const uint4*>(q + (size_t)row1 * (K >> 1)) : nullptr;
+    const __half* s0_r  = (row0 < M) ? (s + (size_t)row0 * n_blocks64) : nullptr;
+    const __half* s1_r  = (row0 < M) ? (s + (size_t)row1 * n_blocks64) : nullptr;
 
-    float total[MAX_B];
+    float total0[MAX_B], total1[MAX_B];
     #pragma unroll
-    for (int b = 0; b < MAX_B; ++b) total[b] = 0.0f;
+    for (int b = 0; b < MAX_B; ++b) { total0[b] = 0.0f; total1[b] = 0.0f; }
 
-    for (int blk = lane; blk < n_blocks64; blk += 32) {
-        const uint4 a0 = q_v4[blk * 2 + 0];
-        const uint4 b0 = q_v4[blk * 2 + 1];
-        const float sc = __half2float(s_r[blk]);
-        const uint32_t w[8] = { a0.x, a0.y, a0.z, a0.w, b0.x, b0.y, b0.z, b0.w };
-        const int base_b16 = blk << 2;
-
-        for (int b = 0; b < B; ++b) {
-            const Q8Blk16* xb_row = x_q8 + (size_t)b * n_blk16 + base_b16;
-            float acc = 0.0f;
-            #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                const Q8Blk16 xb = xb_row[sub];
-                const uint32_t p_lo = w[sub * 2 + 0];
-                const uint32_t p_hi = w[sub * 2 + 1];
-                int32_t sumi = 0;
-                sumi = rdna3_sudot4(unpack_nibbles_4(p_lo & 0xFFFFu), xb.q[0], sumi);
-                sumi = rdna3_sudot4(unpack_nibbles_4(p_lo >> 16),     xb.q[1], sumi);
-                sumi = rdna3_sudot4(unpack_nibbles_4(p_hi & 0xFFFFu), xb.q[2], sumi);
-                sumi = rdna3_sudot4(unpack_nibbles_4(p_hi >> 16),     xb.q[3], sumi);
-                acc = __builtin_fmaf(xb.d, (float)sumi - 7.5f * (float)xb.isum, acc);
+    for (int t0 = 0; t0 < n_blocks64; t0 += 32) {
+        int b16_base = t0 << 2;
+        int b16_lim  = n_blk16 - b16_base;
+        if (tid < 128 && tid < b16_lim) {
+            for (int b = 0; b < B; ++b) {
+                s_x[b][tid] = x_q8[(size_t)b * n_blk16 + b16_base + tid];
             }
-            total[b] = __builtin_fmaf(acc, sc, total[b]);
         }
+        __syncthreads();
+
+        int blk = t0 + lane;
+        if (row0 < M && blk < n_blocks64) {
+            const uint4 a0 = q0_v4[blk * 2 + 0];
+            const uint4 b0 = q0_v4[blk * 2 + 1];
+            const uint4 a1 = q1_v4[blk * 2 + 0];
+            const uint4 b1 = q1_v4[blk * 2 + 1];
+            const float sc0 = __half2float(s0_r[blk]);
+            const float sc1 = __half2float(s1_r[blk]);
+            const uint32_t w0[8] = { a0.x, a0.y, a0.z, a0.w, b0.x, b0.y, b0.z, b0.w };
+            const uint32_t w1[8] = { a1.x, a1.y, a1.z, a1.w, b1.x, b1.y, b1.z, b1.w };
+            const int l_off = lane << 2;
+
+            for (int b = 0; b < B; ++b) {
+                const Q8Blk16* xb_row = &s_x[b][l_off];
+                float acc0 = 0.0f, acc1 = 0.0f;
+                #pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const Q8Blk16 xb = xb_row[sub];
+                    const uint32_t p0_lo = w0[sub * 2 + 0];
+                    const uint32_t p0_hi = w0[sub * 2 + 1];
+                    const uint32_t p1_lo = w1[sub * 2 + 0];
+                    const uint32_t p1_hi = w1[sub * 2 + 1];
+
+                    int32_t s0 = 0, s1 = 0;
+                    s0 = rdna3_sudot4(unpack_nibbles_4(p0_lo & 0xFFFFu), xb.q[0], s0);
+                    s0 = rdna3_sudot4(unpack_nibbles_4(p0_lo >> 16),     xb.q[1], s0);
+                    s0 = rdna3_sudot4(unpack_nibbles_4(p0_hi & 0xFFFFu), xb.q[2], s0);
+                    s0 = rdna3_sudot4(unpack_nibbles_4(p0_hi >> 16),     xb.q[3], s0);
+
+                    s1 = rdna3_sudot4(unpack_nibbles_4(p1_lo & 0xFFFFu), xb.q[0], s1);
+                    s1 = rdna3_sudot4(unpack_nibbles_4(p1_lo >> 16),     xb.q[1], s1);
+                    s1 = rdna3_sudot4(unpack_nibbles_4(p1_hi & 0xFFFFu), xb.q[2], s1);
+                    s1 = rdna3_sudot4(unpack_nibbles_4(p1_hi >> 16),     xb.q[3], s1);
+
+                    const float bias = 7.5f * (float)xb.isum;
+                    acc0 = __builtin_fmaf(xb.d, (float)s0 - bias, acc0);
+                    acc1 = __builtin_fmaf(xb.d, (float)s1 - bias, acc1);
+                }
+                total0[b] = __builtin_fmaf(acc0, sc0, total0[b]);
+                total1[b] = __builtin_fmaf(acc1, sc1, total1[b]);
+            }
+        }
+        __syncthreads();
     }
 
-    for (int b = 0; b < B; ++b) {
-        float v = warp_reduce_sum(total[b]);
-        if (lane == 0) y[(size_t)b * M + row] = v;
+    if (row0 < M) {
+        for (int b = 0; b < B; ++b) {
+            float v0 = warp_reduce_sum(total0[b]);
+            float v1 = warp_reduce_sum(total1[b]);
+            if (lane == 0) {
+                y[(size_t)b * M + row0] = v0;
+                if (row1 != row0) y[(size_t)b * M + row1] = v1;
+            }
+        }
     }
 }
 
@@ -1133,11 +1244,13 @@ void puli_gemm_quad4_sdot4_batch(
         puli_gemv_quad4_sdot4(d_q, d_s, d_x_q8, d_y, M, K, stream);
         return;
     }
-    int blocks = (M + 7) / 8;
+    int blocks = (M + 15) / 16;
     if (B <= 4) {
-        k_gemm_quad4_sdot4_batch<4><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+        k_gemm_quad4_sdot4_batch_lds<4><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+    } else if (B <= 8) {
+        k_gemm_quad4_sdot4_batch_lds<8><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
     } else {
-        k_gemm_quad4_sdot4_batch<PULI_MAX_BATCH><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+        k_gemm_quad4_sdot4_batch_lds<16><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
     }
 }
 

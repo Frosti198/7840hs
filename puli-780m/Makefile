@@ -6,9 +6,9 @@ LDFLAGS  := --offload-arch=$(ARCH) -O3 -lpthread
 TARGET   := puli-780m
 BUILD    := build
 
-CPP_SRCS := src/safetensors.cpp src/tokenizer.cpp src/engine.cpp src/server.cpp src/main.cpp
-HIP_SRCS := src/kernels_puli.hip
-HDRS     := src/safetensors.hpp src/tokenizer.hpp src/kernels_puli.hpp src/engine.hpp src/server.hpp
+CPP_SRCS := src/safetensors.cpp src/tokenizer.cpp src/dflash2.cpp src/engine.cpp src/server.cpp src/main.cpp
+HIP_SRCS := src/kernels_puli.hip src/dflash2_kernels.hip
+HDRS     := src/safetensors.hpp src/tokenizer.hpp src/kernels_puli.hpp src/dflash2.hpp src/engine.hpp src/server.hpp
 
 OBJS := $(patsubst src/%.cpp,$(BUILD)/%.o,$(CPP_SRCS)) \
         $(patsubst src/%.hip,$(BUILD)/%.o,$(HIP_SRCS))
