@@ -1,0 +1,22 @@
+id = "erolox/multi-audio"
+name = "Multi Audio Mixer"
+version = "1.0.0"
+plugin_api = 43
+author = "erolox"
+license = "MIT"
+icon = "headphones"
+description = "Per-device volume mixer for Multi Headphones (2-4+ BT & USB headphones) with separate laptop speakers."
+tags = ["audio", "mixer", "headphones", "bar", "panel"]
+
+[[widget]]
+id = "bar"
+entry = "bar.luau"
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 390
+height = 440
+placement = "attached"
+position = "auto"
+open_near_click = true

@@ -12,3 +12,16 @@ icon = "wifi"
 description = "Inspect active Wi-Fi password/QR and full DNS state (resolvectl + NetworkManager), switch DNS presets without dropping connection, and test lookups."
 plugin_api = 43
 tags = ["network", "wifi", "dns", "bar", "panel", "service", "utility"]
+
+[[plugin]]
+id = "erolox/multi-audio"
+name = "Multi Headphones Mixer"
+version = "1.0.0"
+updated_at = 1798003200
+added_at = 1798003200
+author = "erolox"
+license = "MIT"
+icon = "headphones"
+description = "Per-device volume sliders (Multi Headphones, Bluetooth softvol, USB DAC, Speakers) powered by zero-libc AVX-512 asm-multi-audio."
+plugin_api = 43
+tags = ["audio", "mixer", "pipewire", "bluetooth", "bar", "panel"]
