@@ -465,6 +465,7 @@ void puli_mul_fwht512_q8(
 // =============================================================================
 // Ultra-fast RDNA 3 sudot4 Ternary GEMV (Pass 5A: 28-byte PuliBlk128, 0-LDS, 2 rows/warp)
 // =============================================================================
+template <bool FUSED_SILU>
 __global__ void k_gemv_ternary_sdot4(
     const PuliBlk128* __restrict__ blk_arr,
     const uint8_t*    __restrict__ s,
@@ -499,8 +500,22 @@ __global__ void k_gemv_ternary_sdot4(
     total0 = warp_reduce_sum(total0);
     total1 = warp_reduce_sum(total1);
     if (lane == 0) {
-        y[row0] = total0 * __half2float(r[row0]);
-        if (row1 != row0) y[row1] = total1 * __half2float(r[row1]);
+        float v0 = total0 * __half2float(r[row0]);
+        if constexpr (FUSED_SILU) {
+            float g0 = y[row0];
+            y[row0] = (g0 / (1.0f + expf(-g0))) * v0;
+        } else {
+            y[row0] = v0;
+        }
+        if (row1 != row0) {
+            float v1 = total1 * __half2float(r[row1]);
+            if constexpr (FUSED_SILU) {
+                float g1 = y[row1];
+                y[row1] = (g1 / (1.0f + expf(-g1))) * v1;
+            } else {
+                y[row1] = v1;
+            }
+        }
     }
 }
 
@@ -509,7 +524,15 @@ void puli_gemv_ternary_sdot4(
     const Q8Blk16* d_x_q8, float* d_y, int M, int K, hipStream_t stream
 ) {
     int blocks = (M + 15) / 16;
-    k_gemv_ternary_sdot4<<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K);
+    k_gemv_ternary_sdot4<false><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K);
+}
+
+void puli_gemv_ternary_sdot4_silu_mul(
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
+    const Q8Blk16* d_x_q8, float* d_gate_inout, int M, int K, hipStream_t stream
+) {
+    int blocks = (M + 15) / 16;
+    k_gemv_ternary_sdot4<true><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_gate_inout, M, K);
 }
 
 // =============================================================================
@@ -1134,6 +1157,7 @@ __global__ void k_gemm_ternary_sdot4_batch(
     }
 }
 
+template <int NT>
 __global__ void k_gemm_ternary_wmma16(
     const PuliBlk128* __restrict__ blk_arr,
     const uint8_t*    __restrict__ s,
@@ -1149,7 +1173,7 @@ __global__ void k_gemm_ternary_wmma16(
     const int tid      = threadIdx.x;
     const int wid      = tid >> 5;   // 0..7 (8 warps process 8 b128 blocks per tile)
     const int lane     = tid & 31;
-    const int lane16   = lane & 15;  // 0..15 (row offset for A, token idx for B)
+    const int lane16   = lane & 15;  // 0..15 (row offset for A, token idx within 16-tile for B)
     const int hi       = lane >> 4;  // 0 or 1
     const int row_base = blockIdx.x * 16;
     if (row_base >= M) return;
@@ -1163,7 +1187,12 @@ __global__ void k_gemm_ternary_wmma16(
     const uint32_t* g_row_u32 = reinterpret_cast<const uint32_t*>(blk_arr + (size_t)row_ld * n_blk128);
     const uint8_t*  g_row_s   = s + (size_t)row_ld * n_blk128;
 
-    float total[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float total[NT][8];
+    #pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total[nt][i] = 0.0f;
+    }
     const wmma_v8i zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
 
     for (int t0 = 0; t0 < n_blk128; t0 += 8) {
@@ -1187,27 +1216,36 @@ __global__ void k_gemm_ternary_wmma16(
             const uint32_t g16 = w6 >> 16;
             const int base_b16 = b128 << 3;
 
-            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            float acc[NT][8];
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc[nt][i] = 0.0f;
+            }
 
             auto do_sub = [&](int sub, int32_t t0w, int32_t t1w, int32_t t2w, int32_t t3w, float g_lane) {
                 wmma_v4i a_frag = {t0w, t1w, t2w, t3w};
-                wmma_v4i b_frag = {0, 0, 0, 0};
-                float xd = 0.0f;
-                int32_t xisum = 0;
-                if (lane16 < B) {
-                    const Q8Blk16 xb = x_q8[(size_t)lane16 * n_blk16 + base_b16 + sub];
-                    b_frag[0] = xb.q[0];
-                    b_frag[1] = xb.q[1];
-                    b_frag[2] = xb.q[2];
-                    b_frag[3] = xb.q[3];
-                    xd = xb.d;
-                    xisum = xb.isum;
-                }
-                wmma_v8i d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a_frag, true, b_frag, zero8, false);
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    float gi = __shfl(g_lane, i * 2 + hi, 32);
-                    acc[i] = __builtin_fmaf(gi * xd, (float)(d[i] - xisum), acc[i]);
+                for (int nt = 0; nt < NT; ++nt) {
+                    int tok = nt * 16 + lane16;
+                    wmma_v4i b_frag = {0, 0, 0, 0};
+                    float xd = 0.0f;
+                    int32_t xisum = 0;
+                    if (tok < B) {
+                        const Q8Blk16 xb = x_q8[(size_t)tok * n_blk16 + base_b16 + sub];
+                        b_frag[0] = xb.q[0];
+                        b_frag[1] = xb.q[1];
+                        b_frag[2] = xb.q[2];
+                        b_frag[3] = xb.q[3];
+                        xd = xb.d;
+                        xisum = xb.isum;
+                    }
+                    wmma_v8i d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a_frag, true, b_frag, zero8, false);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        float gi = __shfl(g_lane, i * 2 + hi, 32);
+                        acc[nt][i] = __builtin_fmaf(gi * xd, (float)(d[i] - xisum), acc[nt][i]);
+                    }
                 }
             };
 
@@ -1249,30 +1287,38 @@ __global__ void k_gemm_ternary_wmma16(
 
             const float sc_lane = c_exp2_lut[s_sc[lane16][wid]];
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                float sci = __shfl(sc_lane, i * 2 + hi, 32);
-                total[i] = __builtin_fmaf(acc[i], sci, total[i]);
+            for (int nt = 0; nt < NT; ++nt) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float sci = __shfl(sc_lane, i * 2 + hi, 32);
+                    total[nt][i] = __builtin_fmaf(acc[nt][i], sci, total[nt][i]);
+                }
             }
         }
         __syncthreads();
     }
 
     __shared__ float s_out[8][16][16];
-    if (lane16 < B) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            s_out[wid][i * 2 + hi][lane16] = total[i];
-        }
-    }
-    __syncthreads();
-
     int out_r = tid >> 4;
-    int out_b = tid & 15;
-    if (out_b < B && row_base + out_r < M) {
-        float sum = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) sum += s_out[w][out_r][out_b];
-        y[(size_t)out_b * M + row_base + out_r] = sum * __half2float(r[row_base + out_r]);
+    int out_c = tid & 15;
+    for (int nt = 0; nt < NT; ++nt) {
+        int tok = nt * 16 + lane16;
+        if (tok < B) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s_out[wid][i * 2 + hi][lane16] = total[nt][i];
+            }
+        }
+        __syncthreads();
+
+        int out_b = nt * 16 + out_c;
+        if (out_b < B && row_base + out_r < M) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += s_out[w][out_r][out_c];
+            y[(size_t)out_b * M + row_base + out_r] = sum * __half2float(r[row_base + out_r]);
+        }
+        __syncthreads();
     }
 }
 
@@ -1290,7 +1336,11 @@ void puli_gemm_ternary_sdot4_batch(
         return;
     }
     int blocks = (M + 15) / 16;
-    k_gemm_ternary_wmma16<<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    if (B <= 16) {
+        k_gemm_ternary_wmma16<1><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    } else {
+        k_gemm_ternary_wmma16<2><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    }
 }
 
 // LDS-tiled 16-row/block Batched Quad4 GEMM (3 KiB/token in LDS, 16x less x_q8 L2 traffic!)
@@ -1397,12 +1447,20 @@ void puli_gemm_quad4_sdot4_batch(
         return;
     }
     int blocks = (M + 15) / 16;
-    if (B <= 4) {
-        k_gemm_quad4_sdot4_batch_lds<4><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
-    } else if (B <= 8) {
-        k_gemm_quad4_sdot4_batch_lds<8><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
-    } else {
-        k_gemm_quad4_sdot4_batch_lds<16><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+    int done = 0;
+    while (done < B) {
+        int chunk = B - done;
+        if (chunk > 16) chunk = 16;
+        const Q8Blk16* x_off = d_x_q8 + (size_t)done * (K >> 4);
+        float*         y_off = d_y    + (size_t)done * M;
+        if (chunk <= 4) {
+            k_gemm_quad4_sdot4_batch_lds<4><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
+        } else if (chunk <= 8) {
+            k_gemm_quad4_sdot4_batch_lds<8><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
+        } else {
+            k_gemm_quad4_sdot4_batch_lds<16><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
+        }
+        done += chunk;
     }
 }
 

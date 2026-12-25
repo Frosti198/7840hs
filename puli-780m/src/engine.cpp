@@ -191,7 +191,7 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
     d_branch_ = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::HIDDEN * sizeof(float)));
     d_mgate_  = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::INTER  * sizeof(float)));
     d_mup_    = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::INTER  * sizeof(float)));
-    d_logits_ = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::VOCAB * sizeof(float)));
+    d_logits_ = static_cast<float*>(gpu_alloc(16ULL * PuliConfig::VOCAB * sizeof(float)));
 
     d_token_  = static_cast<int*>(gpu_alloc((size_t)PULI_MAX_BATCH * sizeof(int)));
     d_pos_    = static_cast<int*>(gpu_alloc(sizeof(int)));
@@ -213,7 +213,7 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
 
 bool PuliEngine::load_drafter(const std::string& draft_dir) {
     if (!d_taps_) {
-        d_taps_ = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * DFlash2Config::CONCAT_DIM * sizeof(float)));
+        d_taps_ = static_cast<float*>(gpu_alloc(16ULL * DFlash2Config::CONCAT_DIM * sizeof(float)));
     }
     drafter_ = std::make_unique<DFlash2Drafter>();
     if (!drafter_->load(draft_dir, stream_)) {
@@ -300,12 +300,9 @@ void PuliEngine::emit_step_kernels(bool compute_logits, hipStream_t stream) {
         puli_mul_fwht512_q8(d_norm_, L.mlp_gate.d, d_q8_, PuliConfig::HIDDEN, stream);
         puli_gemv_ternary_sdot4(L.mlp_gate.blk, L.mlp_gate.s, L.mlp_gate.r, d_q8_, d_mgate_, L.mlp_gate.M, L.mlp_gate.K, stream);
 
-        // mlp.up_proj -> d_mup_ (RDNA3 PuliBlk128 sudot4!)
+        // Fused mlp.up_proj + SiLU(d_mgate_) * up -> d_mgate_ (saves 52 launches + d_mup_ traffic!)
         puli_mul_fwht512_q8(d_norm_, L.mlp_up.d, d_q8_, PuliConfig::HIDDEN, stream);
-        puli_gemv_ternary_sdot4(L.mlp_up.blk, L.mlp_up.s, L.mlp_up.r, d_q8_, d_mup_, L.mlp_up.M, L.mlp_up.K, stream);
-
-        // SiLU(gate) * up -> d_mgate_
-        puli_silu_mul_f32(d_mgate_, d_mup_, d_mgate_, PuliConfig::INTER, stream);
+        puli_gemv_ternary_sdot4_silu_mul(L.mlp_up.blk, L.mlp_up.s, L.mlp_up.r, d_q8_, d_mgate_, L.mlp_up.M, L.mlp_up.K, stream);
 
         // mlp.down_proj -> d_branch_ (RDNA3 PuliBlk128 sudot4!)
         puli_mul_fwht512_q8(d_mgate_, L.mlp_down.d, d_q8_, PuliConfig::INTER, stream);
@@ -557,8 +554,9 @@ GenerateStats PuliEngine::generate(
     auto tp0 = std::chrono::steady_clock::now();
     int tok = -1;
     size_t idx = keep;
+    const size_t max_pf_chunk = use_dflash ? 16ULL : (size_t)PULI_MAX_BATCH;
     while (idx < prompt_ids.size()) {
-        int chunk = (int)std::min((size_t)PULI_MAX_BATCH, prompt_ids.size() - idx);
+        int chunk = (int)std::min(max_pf_chunk, prompt_ids.size() - idx);
         bool is_last = (idx + chunk == prompt_ids.size());
         auto res = forward_batch(prompt_ids.data() + idx, chunk, is_last, false, use_dflash);
         if (!h2o_kv_ && !use_dflash) {

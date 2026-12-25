@@ -100,6 +100,17 @@ void puli_gemv_ternary_sdot4(
     hipStream_t stream
 );
 
+// Fused Ternary GEMV + SiLU(gate) * up -> writes directly to d_gate_inout (saves 52 kernel launches!)
+void puli_gemv_ternary_sdot4_silu_mul(
+    const PuliBlk128* d_blk,
+    const uint8_t*    d_s,
+    const __half*     d_r,
+    const Q8Blk16*    d_x_q8,
+    float*            d_gate_inout,
+    int M, int K,
+    hipStream_t stream
+);
+
 // Ultra-fast RDNA 3 sudot4 4-bit Quad GEMV (0-LDS, 2 rows/warp): y[M] = W_quad4 @ x_q8
 void puli_gemv_quad4_sdot4(
     const uint8_t* d_q,          // [M, K/2]  U8
@@ -169,9 +180,9 @@ void puli_argmax_f32(
 );
 
 // =============================================================================
-// Pass 4: Batched kernels (1 <= B <= 16) for 10x Prefill & Speculative Verify
+// Pass 4-7: Batched kernels (1 <= B <= 32) for 2-tile WMMA16 Prefill & Verify
 // =============================================================================
-static constexpr int PULI_MAX_BATCH = 16;
+static constexpr int PULI_MAX_BATCH = 32;
 
 void puli_embed_tokens_batch_f32(
     const uint8_t* d_emb_q, const __half* d_emb_s, const __half* d_emb_d,
