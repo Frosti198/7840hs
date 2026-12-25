@@ -71,6 +71,32 @@ void puli_centered_rmsnorm_res_add_f32(
     hipStream_t stream
 );
 
+// Fused Centered RMSNorm + Residual Add + Next Centered RMSNorm (saves 103 launches/token!)
+void puli_res_add_and_next_rmsnorm_f32(
+    float* d_x,
+    const float* d_branch,
+    const hip_bfloat16* d_w_post,
+    const hip_bfloat16* d_w_next,
+    float* d_norm_out,
+    int dim,
+    float post_eps,
+    float next_eps,
+    hipStream_t stream
+);
+
+void puli_res_add_and_next_rmsnorm_batch_f32(
+    float* d_x,
+    const float* d_branch,
+    const hip_bfloat16* d_w_post,
+    const hip_bfloat16* d_w_next,
+    float* d_norm_out,
+    int dim,
+    int B,
+    float post_eps,
+    float next_eps,
+    hipStream_t stream
+);
+
 // Fused x_rot = FWHT_512(x * d_f16) -> fp32 (for quad4/int8)
 void puli_mul_fwht512_f32(
     const float* d_x,
@@ -121,12 +147,12 @@ void puli_gemv_quad4_sdot4(
     hipStream_t stream
 );
 
-// Int8 GEMV (protected v_proj layers)
-void puli_gemv_int8_f32(
-    const int8_t* d_q,           // [M, K]    I8
-    const __half* d_s,           // [M, K/64] F16
-    const float*  d_x_rot,       // [K]       F32
-    float*        d_y,           // [M]       F32
+// Int8 GEMV via RDNA 3 sudot4 (protected v_proj layers)
+void puli_gemv_int8_sdot4(
+    const int8_t*  d_q,          // [M, K]    I8
+    const __half*  d_s,          // [M, K/64] F16
+    const Q8Blk16* d_x_q8,       // [K/16]    quantized rotated activations
+    float*         d_y,          // [M]       F32
     int M, int K,
     hipStream_t stream
 );
@@ -148,7 +174,9 @@ void puli_qk_norm_rope_kv_write(
     hipStream_t stream
 );
 
-// GQA 32:2 Attention Decode + Sigmoid Gate multiply (+ optional H2O score update)
+// GQA 32:2 Attention Decode + Sigmoid Gate multiply (Split-K=4 FlashDecoding + H2O support)
+static constexpr int PULI_ATTN_SPLITS = 4;
+
 void puli_gqa_attn_decode_gated(
     const float*  d_q,
     const __half* d_k_cache,
@@ -156,6 +184,8 @@ void puli_gqa_attn_decode_gated(
     float*        d_h2o_scores,  // [cache_cap] or nullptr
     const float*  d_gate,
     float*        d_out,
+    float*        d_split_o,     // [32 * PULI_ATTN_SPLITS * 128]
+    float*        d_split_ml,    // [32 * PULI_ATTN_SPLITS * 2] (m, l pairs)
     const int*    d_pos_ptr,
     int           cache_cap,
     int           sliding_win,
@@ -231,8 +261,8 @@ void puli_gemm_quad4_sdot4_batch(
     float* d_y, int M, int K, int B, hipStream_t stream
 );
 
-void puli_gemm_int8_batch_f32(
-    const int8_t* d_q, const __half* d_s, const float* d_x_rot,
+void puli_gemm_int8_sdot4_batch(
+    const int8_t* d_q, const __half* d_s, const Q8Blk16* d_x_q8,
     float* d_y, int M, int K, int B, hipStream_t stream
 );
 

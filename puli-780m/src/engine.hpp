@@ -171,6 +171,8 @@ private:
     float* d_v_ = nullptr;         // [256]
     float* d_agate_ = nullptr;     // [4096]
     float* d_attn_ = nullptr;      // [4096]
+    float* d_attn_split_o_ = nullptr;  // [32 * PULI_ATTN_SPLITS * 128]
+    float* d_attn_split_ml_ = nullptr; // [32 * PULI_ATTN_SPLITS * 2]
     float* d_branch_ = nullptr;    // [6656]
     float* d_mgate_ = nullptr;     // [19968]
     float* d_mup_ = nullptr;       // [19968]
