@@ -225,11 +225,13 @@ void puli_silu_mul_f32(
     hipStream_t stream
 );
 
-// Argmax over vocab logits -> writes best token id to d_argmax[0]
+// Argmax over vocab logits -> writes best token id to d_argmax[0] (Pass 14: 12-block all-CU reduction!)
 void puli_argmax_f32(
     const float* d_logits,
     int vocab_size,
     int* d_argmax,
+    float* d_stage_vals,
+    int*   d_stage_ids,
     hipStream_t stream
 );
 
@@ -267,10 +269,44 @@ void puli_extract_topk_batch_f32(
     hipStream_t stream
 );
 
+// Pass 14: Per-Head Symmetric INT8 KV Cache kernels (1.97x less VRAM & 2x less KV BW -> 32K-64K ctx!)
+void puli_qk_norm_rope_kv_write_i8(
+    float* d_q, float* d_k, const float* d_v,
+    int8_t* d_k_cache, int8_t* d_v_cache,
+    __half* d_k_scale, __half* d_v_scale,
+    const int* d_pos_ptr, int cache_cap, int use_rope,
+    float qk_scale, float rms_eps, hipStream_t stream
+);
+
+void puli_gqa_attn_decode_gated_i8(
+    const float*  d_q,
+    const int8_t* d_k_cache, const int8_t* d_v_cache,
+    const __half* d_k_scale, const __half* d_v_scale,
+    const float*  d_gate, float* d_out,
+    float* d_split_o, float* d_split_ml,
+    const int* d_pos_ptr, int cache_cap, int sliding_win, hipStream_t stream
+);
+
+void puli_qk_norm_rope_kv_write_batch_i8(
+    float* d_q, float* d_k, const float* d_v,
+    int8_t* d_k_cache, int8_t* d_v_cache,
+    __half* d_k_scale, __half* d_v_scale,
+    int pos_base, int B, int cache_cap, int use_rope,
+    float qk_scale, float rms_eps, hipStream_t stream
+);
+
+void puli_gqa_attn_causal_batch_gated_i8(
+    const float*  d_q,
+    const int8_t* d_k_cache, const int8_t* d_v_cache,
+    const __half* d_k_scale, const __half* d_v_scale,
+    const float*  d_gate, float* d_out,
+    int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream
+);
+
 // =============================================================================
-// Pass 4-8: Batched kernels (1 <= B <= 64) for 4-tile WMMA16 Prefill & Verify
+// Pass 4-14: Batched kernels (1 <= B <= 128) for 4x2 WMMA128 Prefill & Verify
 // =============================================================================
-static constexpr int PULI_MAX_BATCH = 64;
+static constexpr int PULI_MAX_BATCH = 128;
 
 void puli_embed_tokens_batch_f32(
     const uint8_t* d_emb_q, const __half* d_emb_s, const __half* d_emb_d,

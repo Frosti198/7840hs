@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
     int max_tokens = 256;
     int max_ctx = 8192;
     bool h2o_kv = false;
+    bool int8_kv = false;
     int h2o_slots = 256;
     std::string strength = "low";
     float temp = 0.0f;
@@ -61,7 +62,8 @@ int main(int argc, char** argv) {
         else if (a == "--ctx" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
-            h2o_kv = (kv == "h2o");
+            h2o_kv  = (kv == "h2o");
+            int8_kv = (kv == "int8");
         }
         else if (a == "--h2o-slots" && i + 1 < argc) h2o_slots = std::atoi(argv[++i]);
         else if (a == "--strength" && i + 1 < argc) strength = argv[++i];
@@ -86,7 +88,7 @@ int main(int argc, char** argv) {
     if (!tok.load(model_dir + "/tokenizer.json")) return 1;
 
     PuliEngine engine;
-    if (!engine.load(model_dir, max_ctx, use_graph, h2o_kv, h2o_slots)) return 1;
+    if (!engine.load(model_dir, max_ctx, use_graph, h2o_kv, h2o_slots, int8_kv)) return 1;
     if (!draft_dir.empty()) {
         if (!engine.load_drafter(draft_dir)) return 1;
     }

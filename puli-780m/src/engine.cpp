@@ -41,11 +41,12 @@ void* PuliEngine::gpu_upload(const void* src, size_t nbytes) {
     return ptr;
 }
 
-bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph, bool h2o_kv, int h2o_slots) {
+bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph, bool h2o_kv, int h2o_slots, bool int8_kv) {
     auto t0 = std::chrono::steady_clock::now();
     max_ctx_ = max_ctx;
     use_graph_ = use_graph;
     h2o_kv_ = h2o_kv;
+    int8_kv_ = int8_kv && !h2o_kv;
     h2o_slots_ = h2o_slots;
     kv_gpu_bytes_ = 0;
 
@@ -168,10 +169,20 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
                 d_h2o_scores_[i] = nullptr;
             }
         }
-        size_t kv_bytes = (size_t)cache_cap_[i] * PuliConfig::KV_DIM * sizeof(__half);
-        d_k_cache_[i] = static_cast<__half*>(gpu_alloc(kv_bytes));
-        d_v_cache_[i] = static_cast<__half*>(gpu_alloc(kv_bytes));
-        kv_gpu_bytes_ += kv_bytes * 2;
+        if (int8_kv_) {
+            size_t kv_bytes = (size_t)cache_cap_[i] * PuliConfig::KV_DIM * sizeof(int8_t);
+            size_t sc_bytes = (size_t)cache_cap_[i] * PuliConfig::NUM_KV * sizeof(__half);
+            d_k_cache_i8_[i] = static_cast<int8_t*>(gpu_alloc(kv_bytes));
+            d_v_cache_i8_[i] = static_cast<int8_t*>(gpu_alloc(kv_bytes));
+            d_k_scale_[i]    = static_cast<__half*>(gpu_alloc(sc_bytes));
+            d_v_scale_[i]    = static_cast<__half*>(gpu_alloc(sc_bytes));
+            kv_gpu_bytes_ += (kv_bytes + sc_bytes) * 2;
+        } else {
+            size_t kv_bytes = (size_t)cache_cap_[i] * PuliConfig::KV_DIM * sizeof(__half);
+            d_k_cache_[i] = static_cast<__half*>(gpu_alloc(kv_bytes));
+            d_v_cache_[i] = static_cast<__half*>(gpu_alloc(kv_bytes));
+            kv_gpu_bytes_ += kv_bytes * 2;
+        }
     }
 
     // Free temporary repack buffers
@@ -210,7 +221,7 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
     std::fprintf(stderr, "puli-780m: loaded 52 layers (%.2f GiB GPU, KV=%.2f MiB [%s], graph=%s) in %.2f s\n",
                  (double)total_gpu_bytes_ / (1024.0 * 1024.0 * 1024.0),
                  (double)kv_gpu_bytes_ / (1024.0 * 1024.0),
-                 h2o_kv_ ? "O(1) H2O" : "FP16",
+                 h2o_kv_ ? "O(1) H2O" : (int8_kv_ ? "INT8" : "FP16"),
                  use_graph_ ? "ON" : "OFF", ms / 1000.0);
     return true;
 }
@@ -264,20 +275,32 @@ void PuliEngine::emit_step_kernels(bool compute_logits, hipStream_t stream) {
         puli_gemv_ternary_sdot4(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_ + 3 * H_B16, d_agate_, L.attn_gate.M, L.attn_gate.K, stream);
 
         // QK-Norm + qk_scale + RoPE (if sliding) + write K,V to cache
-        puli_qk_norm_rope_kv_write(
-            d_q_, d_k_, d_v_,
-            d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
-            d_pos_, cache_cap_[i], sliding ? 1 : 0,
-            PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream
-        );
-
-        // GQA 32:2 Attention + sigmoid(gate) -> d_attn_
         int swin = sliding ? (h2o_kv_ ? cache_cap_[i] : PuliConfig::SLIDING_WIN) : 0;
-        puli_gqa_attn_decode_gated(
-            d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
-            d_agate_, d_attn_, d_attn_split_o_, d_attn_split_ml_,
-            d_pos_, cache_cap_[i], swin, stream
-        );
+        if (int8_kv_) {
+            puli_qk_norm_rope_kv_write_i8(
+                d_q_, d_k_, d_v_,
+                d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i],
+                d_pos_, cache_cap_[i], sliding ? 1 : 0,
+                PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream
+            );
+            puli_gqa_attn_decode_gated_i8(
+                d_q_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i],
+                d_agate_, d_attn_, d_attn_split_o_, d_attn_split_ml_,
+                d_pos_, cache_cap_[i], swin, stream
+            );
+        } else {
+            puli_qk_norm_rope_kv_write(
+                d_q_, d_k_, d_v_,
+                d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
+                d_pos_, cache_cap_[i], sliding ? 1 : 0,
+                PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream
+            );
+            puli_gqa_attn_decode_gated(
+                d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
+                d_agate_, d_attn_, d_attn_split_o_, d_attn_split_ml_,
+                d_pos_, cache_cap_[i], swin, stream
+            );
+        }
 
         // o_proj -> d_branch_ (RDNA3 PuliBlk128 sudot4!)
         puli_mul_fwht512_q8(d_attn_, L.o_proj.d, d_q8_, PuliConfig::Q_DIM, stream);
@@ -309,7 +332,7 @@ void PuliEngine::emit_step_kernels(bool compute_logits, hipStream_t stream) {
         puli_rmsnorm_f32(d_x_, d_final_norm_, d_norm_, PuliConfig::HIDDEN, PuliConfig::RMS_EPS, stream);
         puli_mul_fwht512_q8(d_norm_, head_.d, d_q8_, PuliConfig::HIDDEN, stream);
         puli_gemv_quad4_sdot4(static_cast<const uint8_t*>(head_.q), head_.s, d_q8_, d_logits_, head_.M, head_.K, stream);
-        puli_argmax_f32(d_logits_, PuliConfig::VOCAB, d_argmax_, stream);
+        puli_argmax_f32(d_logits_, PuliConfig::VOCAB, d_argmax_, d_sample_vals_, d_sample_ids_, stream);
     }
 }
 
@@ -398,17 +421,28 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
 
         run_ternary_batch(d_norm_, L.attn_gate, d_agate_, false);
 
-        puli_qk_norm_rope_kv_write_batch(
-            d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
-            pos_base, B, cache_cap_[i], sliding ? 1 : 0,
-            PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_
-        );
-
         int swin = sliding ? (h2o_kv_ ? cache_cap_[i] : PuliConfig::SLIDING_WIN) : 0;
-        puli_gqa_attn_causal_batch_gated(
-            d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
-            d_agate_, d_attn_, pos_base, B, cache_cap_[i], swin, stream_
-        );
+        if (int8_kv_) {
+            puli_qk_norm_rope_kv_write_batch_i8(
+                d_q_, d_k_, d_v_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i],
+                pos_base, B, cache_cap_[i], sliding ? 1 : 0,
+                PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_
+            );
+            puli_gqa_attn_causal_batch_gated_i8(
+                d_q_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i],
+                d_agate_, d_attn_, pos_base, B, cache_cap_[i], swin, stream_
+            );
+        } else {
+            puli_qk_norm_rope_kv_write_batch(
+                d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
+                pos_base, B, cache_cap_[i], sliding ? 1 : 0,
+                PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_
+            );
+            puli_gqa_attn_causal_batch_gated(
+                d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i],
+                d_agate_, d_attn_, pos_base, B, cache_cap_[i], swin, stream_
+            );
+        }
 
         run_ternary_batch(d_attn_, L.o_proj, d_branch_, false);
 
@@ -466,7 +500,7 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
         puli_rmsnorm_f32(d_x_last, d_final_norm_, d_norm_, PuliConfig::HIDDEN, PuliConfig::RMS_EPS, stream_);
         puli_mul_fwht512_q8(d_norm_, head_.d, d_q8_, PuliConfig::HIDDEN, stream_);
         puli_gemv_quad4_sdot4(static_cast<const uint8_t*>(head_.q), head_.s, d_q8_, d_logits_, head_.M, head_.K, stream_);
-        puli_argmax_f32(d_logits_, PuliConfig::VOCAB, d_argmax_, stream_);
+        puli_argmax_f32(d_logits_, PuliConfig::VOCAB, d_argmax_, d_sample_vals_, d_sample_ids_, stream_);
         int last_tok = 0;
         HIP_CHECK(hipMemcpyAsync(&last_tok, d_argmax_, sizeof(int), hipMemcpyDeviceToHost, stream_));
         HIP_CHECK(hipStreamSynchronize(stream_));
@@ -531,10 +565,12 @@ void PuliEngine::profile_breakdown() {
             t_fwht += time_ms([&]() { puli_mul_fwht512_q8(d_norm_, L.attn_gate.d, d_q8_, PuliConfig::HIDDEN, stream_); });
             t_tern += time_ms([&]() { puli_gemv_ternary_sdot4(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_, d_agate_, L.attn_gate.M, L.attn_gate.K, stream_); });
             t_qk += time_ms([&]() {
-                puli_qk_norm_rope_kv_write(d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], d_pos_, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
+                if (int8_kv_) puli_qk_norm_rope_kv_write_i8(d_q_, d_k_, d_v_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i], d_pos_, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
+                else          puli_qk_norm_rope_kv_write(d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], d_pos_, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
             });
             t_attn += time_ms([&]() {
-                puli_gqa_attn_decode_gated(d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], d_agate_, d_attn_, d_attn_split_o_, d_attn_split_ml_, d_pos_, cache_cap_[i], swin, stream_);
+                if (int8_kv_) puli_gqa_attn_decode_gated_i8(d_q_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i], d_agate_, d_attn_, d_attn_split_o_, d_attn_split_ml_, d_pos_, cache_cap_[i], swin, stream_);
+                else          puli_gqa_attn_decode_gated(d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], d_agate_, d_attn_, d_attn_split_o_, d_attn_split_ml_, d_pos_, cache_cap_[i], swin, stream_);
             });
             t_fwht += time_ms([&]() { puli_mul_fwht512_q8(d_attn_, L.o_proj.d, d_q8_, PuliConfig::Q_DIM, stream_); });
             t_tern += time_ms([&]() { puli_gemv_ternary_sdot4(L.o_proj.blk, L.o_proj.s, L.o_proj.r, d_q8_, d_branch_, L.o_proj.M, L.o_proj.K, stream_); });
@@ -556,7 +592,7 @@ void PuliEngine::profile_breakdown() {
             puli_rmsnorm_f32(d_x_, d_final_norm_, d_norm_, PuliConfig::HIDDEN, PuliConfig::RMS_EPS, stream_);
             puli_mul_fwht512_q8(d_norm_, head_.d, d_q8_, PuliConfig::HIDDEN, stream_);
             puli_gemv_quad4_sdot4(static_cast<const uint8_t*>(head_.q), head_.s, d_q8_, d_logits_, head_.M, head_.K, stream_);
-            puli_argmax_f32(d_logits_, PuliConfig::VOCAB, d_argmax_, stream_);
+            puli_argmax_f32(d_logits_, PuliConfig::VOCAB, d_argmax_, d_sample_vals_, d_sample_ids_, stream_);
         });
         double tot = t_emb + t_norm + t_fwht + t_tern + t_quad + t_qk + t_attn + t_head;
         std::fprintf(stderr,
@@ -616,10 +652,12 @@ void PuliEngine::profile_breakdown() {
         t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_norm_, L.attn_gate.d, d_q8_128, PuliConfig::HIDDEN, B, stream_); });
         t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_128, d_agate_, L.attn_gate.M, L.attn_gate.K, B, stream_); });
         t_qk += time_ms([&]() {
-            puli_qk_norm_rope_kv_write_batch(d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], pos_base, B, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
+            if (int8_kv_) puli_qk_norm_rope_kv_write_batch_i8(d_q_, d_k_, d_v_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i], pos_base, B, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
+            else          puli_qk_norm_rope_kv_write_batch(d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], pos_base, B, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
         });
         t_attn += time_ms([&]() {
-            puli_gqa_attn_causal_batch_gated(d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], d_agate_, d_attn_, pos_base, B, cache_cap_[i], swin, stream_);
+            if (int8_kv_) puli_gqa_attn_causal_batch_gated_i8(d_q_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i], d_agate_, d_attn_, pos_base, B, cache_cap_[i], swin, stream_);
+            else          puli_gqa_attn_causal_batch_gated(d_q_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], d_agate_, d_attn_, pos_base, B, cache_cap_[i], swin, stream_);
         });
         t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_attn_, L.o_proj.d, d_q8_128, PuliConfig::Q_DIM, B, stream_); });
         t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.o_proj.blk, L.o_proj.s, L.o_proj.r, d_q8_128, d_branch_, L.o_proj.M, L.o_proj.K, B, stream_); });
@@ -722,14 +760,17 @@ void PuliEngine::save_prefix_slot() {
     if (h2o_kv_ || cached_ids_.size() < 128) return;
     const int L = (int)cached_ids_.size();
 
-    // Compute total half elements needed across all 52 layers
-    size_t total_halves = 0;
+    // Compute total bytes needed across all 52 layers
+    size_t total_elems = 0, total_scales = 0;
     for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
         size_t n_slots = (size_t)std::min(L, cache_cap_[i]);
-        total_halves += n_slots * PuliConfig::KV_DIM * 2; // K + V
+        total_elems  += n_slots * PuliConfig::KV_DIM * 2;
+        total_scales += n_slots * PuliConfig::NUM_KV * 2;
     }
+    size_t total_bytes = int8_kv_ ? (total_elems * sizeof(int8_t) + total_scales * sizeof(__half))
+                                  : (total_elems * sizeof(__half));
     // Cap per-slot host RAM at 512 MiB
-    if (total_halves * sizeof(__half) > (512ULL << 20)) return;
+    if (total_bytes > (512ULL << 20)) return;
 
     // Reuse slot with identical token prefix or evict LRU
     int target = -1;
@@ -751,16 +792,30 @@ void PuliEngine::save_prefix_slot() {
 
     auto& slot = prefix_slots_[target];
     slot.tokens = cached_ids_;
-    slot.kv_host.resize(total_halves);
     slot.last_used = ++prefix_lru_tick_;
 
-    __half* dst = slot.kv_host.data();
-    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
-        size_t elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
-        HIP_CHECK(hipMemcpyAsync(dst, d_k_cache_[i], elems * sizeof(__half), hipMemcpyDeviceToHost, stream_));
-        dst += elems;
-        HIP_CHECK(hipMemcpyAsync(dst, d_v_cache_[i], elems * sizeof(__half), hipMemcpyDeviceToHost, stream_));
-        dst += elems;
+    if (int8_kv_) {
+        slot.kv_i8_host.resize(total_elems);
+        slot.kv_sc_host.resize(total_scales);
+        int8_t* dst = slot.kv_i8_host.data();
+        __half* dsc = slot.kv_sc_host.data();
+        for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+            size_t n_s   = (size_t)std::min(L, cache_cap_[i]);
+            size_t elems = n_s * PuliConfig::KV_DIM;
+            size_t scs   = n_s * PuliConfig::NUM_KV;
+            HIP_CHECK(hipMemcpyAsync(dst, d_k_cache_i8_[i], elems * sizeof(int8_t), hipMemcpyDeviceToHost, stream_)); dst += elems;
+            HIP_CHECK(hipMemcpyAsync(dst, d_v_cache_i8_[i], elems * sizeof(int8_t), hipMemcpyDeviceToHost, stream_)); dst += elems;
+            HIP_CHECK(hipMemcpyAsync(dsc, d_k_scale_[i],    scs   * sizeof(__half), hipMemcpyDeviceToHost, stream_)); dsc += scs;
+            HIP_CHECK(hipMemcpyAsync(dsc, d_v_scale_[i],    scs   * sizeof(__half), hipMemcpyDeviceToHost, stream_)); dsc += scs;
+        }
+    } else {
+        slot.kv_host.resize(total_elems);
+        __half* dst = slot.kv_host.data();
+        for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+            size_t elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
+            HIP_CHECK(hipMemcpyAsync(dst, d_k_cache_[i], elems * sizeof(__half), hipMemcpyDeviceToHost, stream_)); dst += elems;
+            HIP_CHECK(hipMemcpyAsync(dst, d_v_cache_[i], elems * sizeof(__half), hipMemcpyDeviceToHost, stream_)); dst += elems;
+        }
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
 }
@@ -770,14 +825,29 @@ bool PuliEngine::restore_prefix_slot(int slot_idx, size_t keep_len) {
     auto& slot = prefix_slots_[slot_idx];
     const int L = (int)slot.tokens.size();
     const int K = (int)keep_len;
-    const __half* src = slot.kv_host.data();
-    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
-        size_t stored_elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
-        size_t copy_elems   = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::KV_DIM;
-        HIP_CHECK(hipMemcpyAsync(d_k_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
-        src += stored_elems;
-        HIP_CHECK(hipMemcpyAsync(d_v_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
-        src += stored_elems;
+    if (int8_kv_) {
+        const int8_t* src = slot.kv_i8_host.data();
+        const __half* ssc = slot.kv_sc_host.data();
+        for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+            size_t st_e = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
+            size_t cp_e = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::KV_DIM;
+            size_t st_s = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::NUM_KV;
+            size_t cp_s = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::NUM_KV;
+            HIP_CHECK(hipMemcpyAsync(d_k_cache_i8_[i], src, cp_e * sizeof(int8_t), hipMemcpyHostToDevice, stream_)); src += st_e;
+            HIP_CHECK(hipMemcpyAsync(d_v_cache_i8_[i], src, cp_e * sizeof(int8_t), hipMemcpyHostToDevice, stream_)); src += st_e;
+            HIP_CHECK(hipMemcpyAsync(d_k_scale_[i],    ssc, cp_s * sizeof(__half), hipMemcpyHostToDevice, stream_)); ssc += st_s;
+            HIP_CHECK(hipMemcpyAsync(d_v_scale_[i],    ssc, cp_s * sizeof(__half), hipMemcpyHostToDevice, stream_)); ssc += st_s;
+        }
+    } else {
+        const __half* src = slot.kv_host.data();
+        for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+            size_t stored_elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
+            size_t copy_elems   = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::KV_DIM;
+            HIP_CHECK(hipMemcpyAsync(d_k_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
+            src += stored_elems;
+            HIP_CHECK(hipMemcpyAsync(d_v_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
+            src += stored_elems;
+        }
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
     slot.last_used = ++prefix_lru_tick_;

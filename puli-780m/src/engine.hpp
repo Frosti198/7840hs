@@ -94,7 +94,7 @@ public:
     PuliEngine(const PuliEngine&) = delete;
     PuliEngine& operator=(const PuliEngine&) = delete;
 
-    bool load(const std::string& model_dir, int max_ctx = 8192, bool use_graph = true, bool h2o_kv = false, int h2o_slots = 512);
+    bool load(const std::string& model_dir, int max_ctx = 8192, bool use_graph = true, bool h2o_kv = false, int h2o_slots = 512, bool int8_kv = false);
     bool load_drafter(const std::string& draft_dir);
     void reset_kv();
 
@@ -132,10 +132,12 @@ private:
     void save_prefix_slot();
     bool restore_prefix_slot(int slot_idx, size_t keep_len);
 
-    // Pass 12: Multi-slot Host-RAM LRU KV Prefix Cache (0 extra VRAM, ~2 ms session switch!)
+    // Pass 12-14: Multi-slot Host-RAM LRU KV Prefix Cache (supports FP16 and INT8 KV!)
     struct KvPrefixSlot {
         std::vector<int> tokens;
-        std::vector<__half> kv_host; // packed K then V per layer for min(len, cache_cap_[i]) slots
+        std::vector<__half> kv_host;      // FP16 KV mode
+        std::vector<int8_t> kv_i8_host;   // INT8 KV mode
+        std::vector<__half> kv_sc_host;   // INT8 KV scales
         uint64_t last_used = 0;
     };
     static constexpr int MAX_PREFIX_SLOTS = 3;
@@ -146,6 +148,7 @@ private:
     int pos_ = 0;
     bool use_graph_ = true;
     bool h2o_kv_ = false;
+    bool int8_kv_ = false;
     int h2o_slots_ = 512;
     size_t total_gpu_bytes_ = 0;
     size_t kv_gpu_bytes_ = 0;
@@ -167,9 +170,13 @@ private:
     // 52 layers
     PuliLayerWeights layers_[PuliConfig::NUM_LAYERS];
 
-    // KV caches
+    // KV caches (FP16 or Pass 14 INT8)
     __half* d_k_cache_[PuliConfig::NUM_LAYERS] = {};
     __half* d_v_cache_[PuliConfig::NUM_LAYERS] = {};
+    int8_t* d_k_cache_i8_[PuliConfig::NUM_LAYERS] = {};
+    int8_t* d_v_cache_i8_[PuliConfig::NUM_LAYERS] = {};
+    __half* d_k_scale_[PuliConfig::NUM_LAYERS] = {};
+    __half* d_v_scale_[PuliConfig::NUM_LAYERS] = {};
     float*  d_h2o_scores_[PuliConfig::NUM_LAYERS] = {};
     int cache_cap_[PuliConfig::NUM_LAYERS] = {};
 
