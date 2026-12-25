@@ -11,7 +11,7 @@
 static void print_usage() {
     std::fprintf(stderr,
         "Usage: puli-780m [options] [prompt]\n"
-        "  --model-dir DIR     Model directory (default: /home/erolox/models/Loyal-Puli-30B)\n"
+        "  --model-dir DIR     Model directory (default: /home/erolox/models/Loyal-Puli-1.5-30B)\n"
         "  --draft DIR         DFlash-2 draft model directory (enables neural speculative decode)\n"
         "  --draft-len N       DFlash-2 draft tokens per verify step 1..15 (default: 3)\n"
         "  --max-tokens N      Max generated tokens (default: 256)\n"
@@ -32,7 +32,7 @@ static void print_usage() {
 }
 
 int main(int argc, char** argv) {
-    std::string model_dir = "/home/erolox/models/Loyal-Puli-30B";
+    std::string model_dir = "/home/erolox/models/Loyal-Puli-1.5-30B";
     std::string draft_dir;
     int draft_len = 3;
     int max_tokens = 256;

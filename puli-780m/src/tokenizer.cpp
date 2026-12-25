@@ -462,12 +462,18 @@ std::string PuliTokenizer::format_chat(
     const std::string& system_prompt
 ) const {
     std::string sys = system_prompt.empty() ? "You are a helpful AI assistant." : system_prompt;
+    // Loyal Puli 1.5 (Muse Glimmer 1.5) uses numeric reasoning strength: low=8, medium=32, high=256, xhigh=512
+    std::string rs = reasoning_strength;
+    if      (rs == "low")    rs = "8";
+    else if (rs == "medium") rs = "32";
+    else if (rs == "high")   rs = "256";
+    else if (rs == "xhigh")  rs = "512";
+
     std::ostringstream oss;
     oss << "<|begin_of_text|><|start|>system<|message|>"
-        << sys << "\n"
-        << "Knowledge cutoff: 2026-01-04.\n"
-        << "Current date: 2026-12-23.\n\n"
-        << "Reasoning strength: " << reasoning_strength << ".\n\n"
+        << sys << "\n\n"
+        << "Knowledge cutoff: 2026-02-28.\n\n"
+        << "Reasoning strength: " << rs << ".\n\n"
         << "# Valid recipients: \"self\", \"user\".<|eot|>";
     for (const auto& m : messages) {
         if (m.first == "system") continue;
