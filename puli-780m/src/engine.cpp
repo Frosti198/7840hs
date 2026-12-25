@@ -194,6 +194,8 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
     d_logits_ = static_cast<float*>(gpu_alloc(16ULL * PuliConfig::VOCAB * sizeof(float)));
     d_sample_vals_ = static_cast<float*>(gpu_alloc((size_t)PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K * sizeof(float)));
     d_sample_ids_  = static_cast<int*>(gpu_alloc((size_t)PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K * sizeof(int)));
+    d_spec_vals_   = static_cast<float*>(gpu_alloc(16ULL * PULI_SAMPLE_MAX_K * sizeof(float)));
+    d_spec_ids_    = static_cast<int*>(gpu_alloc(16ULL * PULI_SAMPLE_MAX_K * sizeof(int)));
 
     d_token_  = static_cast<int*>(gpu_alloc((size_t)PULI_MAX_BATCH * sizeof(int)));
     d_pos_    = static_cast<int*>(gpu_alloc(sizeof(int)));
@@ -249,25 +251,17 @@ void PuliEngine::emit_step_kernels(bool compute_logits, hipStream_t stream) {
         const auto& L = layers_[i];
         bool sliding = PuliConfig::is_sliding(i);
 
-        // q_proj (RDNA3 PuliBlk128 sudot4!)
-        puli_mul_fwht512_q8(d_norm_, L.q_proj.d, d_q8_, PuliConfig::HIDDEN, stream);
-        puli_gemv_ternary_sdot4(L.q_proj.blk, L.q_proj.s, L.q_proj.r, d_q8_, d_q_, L.q_proj.M, L.q_proj.K, stream);
-
-        // k_proj (RDNA3 sudot4!)
-        puli_mul_fwht512_q8(d_norm_, L.k_proj.d, d_q8_, PuliConfig::HIDDEN, stream);
-        puli_gemv_quad4_sdot4(static_cast<const uint8_t*>(L.k_proj.q), L.k_proj.s, d_q8_, d_k_, L.k_proj.M, L.k_proj.K, stream);
-
-        // v_proj (quad4 sudot4 or protected int8 sudot4!)
-        puli_mul_fwht512_q8(d_norm_, L.v_proj.d, d_q8_, PuliConfig::HIDDEN, stream);
+        // Pass 13: Fused 4-projection FWHT+Q8 (q, k, v, attn_gate share d_norm_ -> -156 launches/tok!)
+        constexpr int H_B16 = PuliConfig::HIDDEN / 16;
+        puli_mul_fwht512_q8_x4(d_norm_, L.q_proj.d, L.k_proj.d, L.v_proj.d, L.attn_gate.d, d_q8_, PuliConfig::HIDDEN, stream);
+        puli_gemv_ternary_sdot4(L.q_proj.blk, L.q_proj.s, L.q_proj.r, d_q8_ + 0 * H_B16, d_q_, L.q_proj.M, L.q_proj.K, stream);
+        puli_gemv_quad4_sdot4(static_cast<const uint8_t*>(L.k_proj.q), L.k_proj.s, d_q8_ + 1 * H_B16, d_k_, L.k_proj.M, L.k_proj.K, stream);
         if (L.v_proj.is_int8) {
-            puli_gemv_int8_sdot4(static_cast<const int8_t*>(L.v_proj.q), L.v_proj.s, d_q8_, d_v_, L.v_proj.M, L.v_proj.K, stream);
+            puli_gemv_int8_sdot4(static_cast<const int8_t*>(L.v_proj.q), L.v_proj.s, d_q8_ + 2 * H_B16, d_v_, L.v_proj.M, L.v_proj.K, stream);
         } else {
-            puli_gemv_quad4_sdot4(static_cast<const uint8_t*>(L.v_proj.q), L.v_proj.s, d_q8_, d_v_, L.v_proj.M, L.v_proj.K, stream);
+            puli_gemv_quad4_sdot4(static_cast<const uint8_t*>(L.v_proj.q), L.v_proj.s, d_q8_ + 2 * H_B16, d_v_, L.v_proj.M, L.v_proj.K, stream);
         }
-
-        // attn gate_proj (RDNA3 PuliBlk128 sudot4!)
-        puli_mul_fwht512_q8(d_norm_, L.attn_gate.d, d_q8_, PuliConfig::HIDDEN, stream);
-        puli_gemv_ternary_sdot4(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_, d_agate_, L.attn_gate.M, L.attn_gate.K, stream);
+        puli_gemv_ternary_sdot4(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_ + 3 * H_B16, d_agate_, L.attn_gate.M, L.attn_gate.K, stream);
 
         // QK-Norm + qk_scale + RoPE (if sliding) + write K,V to cache
         puli_qk_norm_rope_kv_write(
@@ -292,13 +286,12 @@ void PuliEngine::emit_step_kernels(bool compute_logits, hipStream_t stream) {
         // Fused x += post_attention_layernorm(branch) + pre_feedforward_layernorm(x) -> d_norm_
         puli_res_add_and_next_rmsnorm_f32(d_x_, d_branch_, L.post_attn_norm, L.pre_ffn_norm, d_norm_, PuliConfig::HIDDEN, PuliConfig::POST_EPS, PuliConfig::RMS_EPS, stream);
 
-        // mlp.gate_proj -> d_mgate_ (RDNA3 PuliBlk128 sudot4!)
-        puli_mul_fwht512_q8(d_norm_, L.mlp_gate.d, d_q8_, PuliConfig::HIDDEN, stream);
-        puli_gemv_ternary_sdot4(L.mlp_gate.blk, L.mlp_gate.s, L.mlp_gate.r, d_q8_, d_mgate_, L.mlp_gate.M, L.mlp_gate.K, stream);
+        // Pass 13: Fused 2-projection FWHT+Q8 (mlp_gate & mlp_up share d_norm_ -> -52 launches/tok!)
+        puli_mul_fwht512_q8_x2(d_norm_, L.mlp_gate.d, L.mlp_up.d, d_q8_, PuliConfig::HIDDEN, stream);
+        puli_gemv_ternary_sdot4(L.mlp_gate.blk, L.mlp_gate.s, L.mlp_gate.r, d_q8_ + 0 * H_B16, d_mgate_, L.mlp_gate.M, L.mlp_gate.K, stream);
 
         // Fused mlp.up_proj + SiLU(d_mgate_) * up -> d_mgate_ (saves 52 launches + d_mup_ traffic!)
-        puli_mul_fwht512_q8(d_norm_, L.mlp_up.d, d_q8_, PuliConfig::HIDDEN, stream);
-        puli_gemv_ternary_sdot4_silu_mul(L.mlp_up.blk, L.mlp_up.s, L.mlp_up.r, d_q8_, d_mgate_, L.mlp_up.M, L.mlp_up.K, stream);
+        puli_gemv_ternary_sdot4_silu_mul(L.mlp_up.blk, L.mlp_up.s, L.mlp_up.r, d_q8_ + 1 * H_B16, d_mgate_, L.mlp_up.M, L.mlp_up.K, stream);
 
         // mlp.down_proj -> d_branch_ (RDNA3 PuliBlk128 sudot4!)
         puli_mul_fwht512_q8(d_mgate_, L.mlp_down.d, d_q8_, PuliConfig::INTER, stream);
@@ -338,7 +331,7 @@ void PuliEngine::build_graphs() {
     HIP_CHECK(hipGraphInstantiate(&exec_prefill_, graph_prefill_, nullptr, nullptr, 0));
 }
 
-int PuliEngine::forward_token(int token_id, bool compute_logits) {
+int PuliEngine::forward_token(int token_id, bool compute_logits, bool sync_argmax) {
     if (!h2o_kv_ && pos_ >= max_ctx_) return 200001; // EOS (H2O mode supports infinite context!)
     int cur_pos = pos_;
     HIP_CHECK(hipMemcpyAsync(d_token_, &token_id, sizeof(int), hipMemcpyHostToDevice, stream_));
@@ -351,7 +344,7 @@ int PuliEngine::forward_token(int token_id, bool compute_logits) {
     }
 
     pos_++;
-    if (!compute_logits) {
+    if (!compute_logits || !sync_argmax) {
         return -1;
     }
 
@@ -776,17 +769,19 @@ bool PuliEngine::restore_prefix_slot(int slot_idx, size_t keep_len) {
     if (slot_idx < 0 || slot_idx >= (int)prefix_slots_.size()) return false;
     auto& slot = prefix_slots_[slot_idx];
     const int L = (int)slot.tokens.size();
+    const int K = (int)keep_len;
     const __half* src = slot.kv_host.data();
     for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
-        size_t elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
-        HIP_CHECK(hipMemcpyAsync(d_k_cache_[i], src, elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
-        src += elems;
-        HIP_CHECK(hipMemcpyAsync(d_v_cache_[i], src, elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
-        src += elems;
+        size_t stored_elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
+        size_t copy_elems   = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::KV_DIM;
+        HIP_CHECK(hipMemcpyAsync(d_k_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
+        src += stored_elems;
+        HIP_CHECK(hipMemcpyAsync(d_v_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
+        src += stored_elems;
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
     slot.last_used = ++prefix_lru_tick_;
-    pos_ = (int)keep_len;
+    pos_ = K;
     cached_ids_.assign(slot.tokens.begin(), slot.tokens.begin() + keep_len);
     return true;
 }
@@ -800,15 +795,13 @@ GenerateStats PuliEngine::generate(
     if (prompt_ids.empty()) return st;
     st.prompt_tokens = (int)prompt_ids.size();
 
-    // 1. Batched Prefill with Multi-Slot Host-RAM LRU KV Prefix Caching (FP16 mode, non-drafter)!
+    // 1. Batched Prefill with Multi-Slot Host-RAM LRU KV Prefix Caching (FP16 linear max_ctx_ on all 52 layers!)
     const bool use_dflash = (drafter_ && drafter_->is_loaded() && params.speculative && params.temperature <= 0.0f);
     auto match_prefix = [&](const std::vector<int>& cached) -> size_t {
         if (cached.empty() || prompt_ids.size() <= 1) return 0;
         size_t max_k = std::min(cached.size(), prompt_ids.size() - 1);
         size_t k = 0;
         while (k < max_k && cached[k] == prompt_ids[k]) k++;
-        // Sliding-window ring buffer cannot safely rewind past SLIDING_WIN once overwritten
-        if (cached.size() > (size_t)PuliConfig::SLIDING_WIN && k < cached.size()) return 0;
         return k;
     };
 
@@ -867,11 +860,11 @@ GenerateStats PuliEngine::generate(
     auto tp1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
-    // History for 4-gram / 3-gram prompt lookup speculative decoding (0 extra VRAM!)
+    // History for longest-match (6..3-gram) prompt lookup speculative decoding (0 extra VRAM!)
     std::vector<int> history = prompt_ids;
     auto find_ngram_draft = [&](int max_draft) -> std::vector<int> {
         const size_t n = history.size();
-        for (int gram = 4; gram >= 3; --gram) {
+        for (int gram = 6; gram >= 3; --gram) {
             if (n < (size_t)gram + 1) continue;
             // Search backwards for most recent match of last `gram` tokens
             for (size_t p = n - gram - 1; ; --p) {
@@ -957,13 +950,14 @@ GenerateStats PuliEngine::generate(
             }
         }
 
-        // Path B: Speculative 4-gram/3-gram draft + batched verify (greedy bit-exact!)
-        if (!use_dflash && params.speculative && params.temperature <= 0.0f && (params.max_tokens - step) >= 2) {
-            int max_d = std::min(3, params.max_tokens - step - 1);
+        // Path B: Pass 13 Zero-VRAM Longest-Match Speculative Decode (greedy AND temp>0 Leviathan exact!)
+        const bool can_spec_sample = (params.temperature <= 0.0f) || (params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K);
+        if (!use_dflash && params.speculative && can_spec_sample && (params.max_tokens - step) >= 2) {
+            int max_d = std::min(12, params.max_tokens - step - 1);
             auto draft = find_ngram_draft(max_d);
             if (!draft.empty()) {
                 int saved_pos = pos_;
-                int batch_ids[4];
+                int batch_ids[16];
                 batch_ids[0] = tok;
                 int B = 1 + (int)draft.size();
                 for (size_t d = 0; d < draft.size(); ++d) batch_ids[1 + d] = draft[d];
@@ -971,25 +965,128 @@ GenerateStats PuliEngine::generate(
                 st.spec_drafted += (int)draft.size();
                 auto preds = forward_batch(batch_ids, B, true, true);
 
-                // Verify token-by-token (100% bit-exact greedy match!)
                 int accepted = 0;
                 bool stopped = false;
-                for (int j = 0; j < B && step < params.max_tokens; ++j) {
-                    int pt = preds[j];
-                    if (pt == 200001 || pt == 200008) { stopped = true; break; }
-                    history.push_back(pt);
-                    st.generated_tokens++;
-                    step++;
-                    tok = pt;
-                    if (!on_token(pt)) { stopped = true; break; }
 
-                    if (j < (int)draft.size() && pt == draft[j]) {
-                        accepted++;
-                        st.spec_accepted++;
-                    } else {
-                        // First mismatch: rewind KV pos_ to right after the accepted prefix!
-                        pos_ = saved_pos + 1 + accepted;
-                        break;
+                if (params.temperature <= 0.0f) {
+                    // 100% bit-exact greedy verify
+                    for (int j = 0; j < B && step < params.max_tokens; ++j) {
+                        int pt = preds[j];
+                        if (pt == 200001 || pt == 200008) { stopped = true; break; }
+                        history.push_back(pt);
+                        st.generated_tokens++;
+                        step++;
+                        tok = pt;
+                        if (!on_token(pt)) { stopped = true; break; }
+
+                        if (j < (int)draft.size() && pt == draft[j]) {
+                            accepted++;
+                            st.spec_accepted++;
+                        } else {
+                            pos_ = saved_pos + 1 + accepted;
+                            break;
+                        }
+                    }
+                } else {
+                    // Exact Leviathan rejection sampling on GPU-extracted softcapped top-K (0 distribution bias!)
+                    const int K = params.top_k;
+                    puli_extract_topk_batch_f32(
+                        d_logits_, PuliConfig::VOCAB, B, K,
+                        PuliConfig::OUT_MULT, PuliConfig::SOFTCAP,
+                        d_sample_vals_, d_sample_ids_,
+                        d_spec_vals_, d_spec_ids_, stream_
+                    );
+                    float h_vals[16 * PULI_SAMPLE_MAX_K];
+                    int   h_ids[16 * PULI_SAMPLE_MAX_K];
+                    HIP_CHECK(hipMemcpyAsync(h_vals, d_spec_vals_, (size_t)B * K * sizeof(float), hipMemcpyDeviceToHost, stream_));
+                    HIP_CHECK(hipMemcpyAsync(h_ids,  d_spec_ids_,  (size_t)B * K * sizeof(int),   hipMemcpyDeviceToHost, stream_));
+                    HIP_CHECK(hipStreamSynchronize(stream_));
+
+                    auto next_u = [&]() -> float {
+                        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                        return (float)((double)(rng * 0x2545F4914F6CDD1DULL) / (double)UINT64_MAX);
+                    };
+
+                    for (int j = 0; j < B && step < params.max_tokens; ++j) {
+                        const float* vj = h_vals + j * K;
+                        const int*   ij = h_ids  + j * K;
+                        float probs[PULI_SAMPLE_MAX_K];
+                        float max_l = vj[0];
+                        float sum = 0.0f;
+                        for (int k = 0; k < K; ++k) {
+                            float p = std::exp((vj[k] - max_l) / params.temperature);
+                            probs[k] = p;
+                            sum += p;
+                        }
+                        float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                        float cum = 0.0f;
+                        int cut = K;
+                        for (int k = 0; k < K; ++k) {
+                            probs[k] *= inv_sum;
+                            cum += probs[k];
+                            if (cum >= params.top_p) { cut = k + 1; break; }
+                        }
+                        // Renormalize nucleus to sum=1
+                        float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 0.0f;
+                        for (int k = 0; k < cut; ++k) probs[k] *= inv_cum;
+
+                        if (j < (int)draft.size()) {
+                            int d_tok = draft[j];
+                            int d_idx = -1;
+                            for (int k = 0; k < cut; ++k) {
+                                if (ij[k] == d_tok) { d_idx = k; break; }
+                            }
+                            float p_d = (d_idx >= 0) ? probs[d_idx] : 0.0f;
+                            if (next_u() < p_d) {
+                                // Accept draft token!
+                                if (d_tok == 200001 || d_tok == 200008) { stopped = true; break; }
+                                history.push_back(d_tok);
+                                st.generated_tokens++;
+                                step++;
+                                tok = d_tok;
+                                accepted++;
+                                st.spec_accepted++;
+                                if (!on_token(d_tok)) { stopped = true; break; }
+                                continue;
+                            } else {
+                                // Reject: sample from exact residual distribution (zero out p_d, renormalize)
+                                if (d_idx >= 0) probs[d_idx] = 0.0f;
+                                float rsum = 0.0f;
+                                for (int k = 0; k < cut; ++k) rsum += probs[k];
+                                int bonus = ij[0];
+                                if (rsum > 0.0f) {
+                                    float r = next_u() * rsum;
+                                    float acc = 0.0f;
+                                    for (int k = 0; k < cut; ++k) {
+                                        acc += probs[k];
+                                        if (r <= acc) { bonus = ij[k]; break; }
+                                    }
+                                }
+                                if (bonus == 200001 || bonus == 200008) { stopped = true; break; }
+                                history.push_back(bonus);
+                                st.generated_tokens++;
+                                step++;
+                                tok = bonus;
+                                pos_ = saved_pos + 1 + accepted;
+                                if (!on_token(bonus)) { stopped = true; break; }
+                                break;
+                            }
+                        } else {
+                            // All draft tokens accepted: sample final bonus token from target distribution!
+                            float r = next_u();
+                            float acc = 0.0f;
+                            int bonus = ij[0];
+                            for (int k = 0; k < cut; ++k) {
+                                acc += probs[k];
+                                if (r <= acc) { bonus = ij[k]; break; }
+                            }
+                            if (bonus == 200001 || bonus == 200008) { stopped = true; break; }
+                            history.push_back(bonus);
+                            st.generated_tokens++;
+                            step++;
+                            tok = bonus;
+                            if (!on_token(bonus)) { stopped = true; break; }
+                        }
                     }
                 }
                 if (!h2o_kv_) {
@@ -1001,11 +1098,15 @@ GenerateStats PuliEngine::generate(
             }
         }
 
-        // Standard fast static HIP Graph single-token decode (11.1+ tok/s)
+        // Standard fast static HIP Graph single-token decode (single sync on temp>0!)
         int in_tok = tok;
-        tok = forward_token(in_tok, true);
+        if (params.temperature > 0.0f) {
+            (void)forward_token(in_tok, true, false);
+            tok = sample_from_logits(params, rng);
+        } else {
+            tok = forward_token(in_tok, true, true);
+        }
         if (!h2o_kv_ && !use_dflash) cached_ids_.push_back(in_tok);
-        if (params.temperature > 0.0f) tok = sample_from_logits(params, rng);
         if (tok == 200001 || tok == 200008) break;
         history.push_back(tok);
         st.generated_tokens++;

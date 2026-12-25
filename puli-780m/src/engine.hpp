@@ -98,8 +98,8 @@ public:
     bool load_drafter(const std::string& draft_dir);
     void reset_kv();
 
-    // Run single token forward pass at current pos_, advances pos_, returns argmax token id
-    int forward_token(int token_id, bool compute_logits = true);
+    // Run single token forward pass at current pos_, advances pos_, returns argmax token id (or -1 if !sync_argmax)
+    int forward_token(int token_id, bool compute_logits = true, bool sync_argmax = true);
 
     // Run batched forward pass (1 <= B <= 16).
     // If logits_all=false: computes argmax only for last token (returns size 1) if compute_logits=true.
@@ -189,6 +189,8 @@ private:
     float* d_logits_ = nullptr;    // [202048]
     float* d_sample_vals_ = nullptr; // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
     int*   d_sample_ids_  = nullptr; // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
+    float* d_spec_vals_   = nullptr; // [16 * PULI_SAMPLE_MAX_K] (for temp>0 Leviathan verify)
+    int*   d_spec_ids_    = nullptr; // [16 * PULI_SAMPLE_MAX_K]
 
     int* d_token_ = nullptr;       // [16]
     int* d_pos_ = nullptr;         // [1]

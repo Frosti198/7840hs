@@ -113,11 +113,28 @@ void puli_mul_fwht512_f32(
     hipStream_t stream
 );
 
-// Fused x_rot = FWHT_512(x * d_f16) -> Q8Blk16[dim/16] (for RDNA3 sudot4 ternary GEMV!)
+// Fused x_rot = FWHT_512(x * d_f16) -> Q8Blk16[dim/16] (Pass 13: 8-warp parallel quant)
 void puli_mul_fwht512_q8(
     const float* d_x,
     const __half* d_d,
     Q8Blk16* d_q8_out,
+    int dim,
+    hipStream_t stream
+);
+
+// Pass 13: Fused multi-projection B=1 FWHT+Q8 (eliminates 208 launches/tok & 13-block CU tail!)
+void puli_mul_fwht512_q8_x4(
+    const float* d_x,
+    const __half* d_d0, const __half* d_d1, const __half* d_d2, const __half* d_d3,
+    Q8Blk16* d_q8_out, // [4 * (dim/16)] contiguous slices
+    int dim,
+    hipStream_t stream
+);
+
+void puli_mul_fwht512_q8_x2(
+    const float* d_x,
+    const __half* d_d0, const __half* d_d1,
+    Q8Blk16* d_q8_out, // [2 * (dim/16)] contiguous slices
     int dim,
     hipStream_t stream
 );
@@ -232,6 +249,21 @@ void puli_sample_topk_topp_f32(
     float* d_stage_vals,  // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
     int*   d_stage_ids,   // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
     int*   d_out_tok,     // [1]
+    hipStream_t stream
+);
+
+// Pass 13: Extract softcapped top-K for B logit rows (for exact Leviathan rejection sampling on temp>0)
+void puli_extract_topk_batch_f32(
+    const float* d_logits,
+    int vocab_size,
+    int B,
+    int top_k,
+    float out_mult,
+    float softcap,
+    float* d_stage_vals,  // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
+    int*   d_stage_ids,   // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
+    float* d_out_vals,    // [B * top_k] (already softcapped!)
+    int*   d_out_ids,     // [B * top_k]
     hipStream_t stream
 );
 

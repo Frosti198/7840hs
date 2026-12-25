@@ -595,8 +595,59 @@ void puli_mul_fwht512_f32(
     k_mul_fwht512_f32<<<dim / 512, 256, 0, stream>>>(d_x, d_d, d_out);
 }
 
+// Pass 13: Non-temporal 128-bit streaming load (compiles to global_load_b128 ..., slc dlc on gfx1103)
+// Single-use weight matrices (6.34 GB/tok) bypass GL0/GL1 and stream past 2 MiB L2 so d_q8_ & KV stay hot!
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint4 nt_load_u4(const uint4* ptr) {
+    u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
 // =============================================================================
-// Fused x_rot = FWHT_512(x * d_f16) -> Q8Blk16[dim/16] (Pass 8: register-shuffle FWHT)
+// Pass 13: 8-Warp Parallel Q8 Quantization helper (all 256 threads active, 0 extra barriers!)
+// =============================================================================
+__device__ __forceinline__ void quantize_s512_to_q8_parallel(
+    const float* __restrict__ s,
+    Q8Blk16*     __restrict__ out_q8_base,
+    int tid
+) {
+    const int blk_id = tid >> 3;       // 0..31 (32 Q8Blk16 blocks per 512 elements)
+    const int sub_id = tid & 7;        // 0..7  (8 threads per 16-element block, 2 elems/thread)
+    const float a0 = s[blk_id * 16 + sub_id * 2 + 0];
+    const float a1 = s[blk_id * 16 + sub_id * 2 + 1];
+
+    float amax = fmaxf(fabsf(a0), fabsf(a1));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    int q0 = max(-127, min(127, __float2int_rn(a0 * inv_s)));
+    int q1 = max(-127, min(127, __float2int_rn(a1 * inv_s)));
+
+    uint32_t p16 = (uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8);
+    uint32_t hi16 = __shfl_xor(p16, 1, 32);
+
+    int32_t isum = q0 + q1;
+    isum += __shfl_xor(isum, 4, 32);
+    isum += __shfl_xor(isum, 2, 32);
+    isum += __shfl_xor(isum, 1, 32);
+
+    Q8Blk16* dst = out_q8_base + blk_id;
+    if ((sub_id & 1) == 0) {
+        dst->q[sub_id >> 1] = (int32_t)(p16 | (hi16 << 16));
+    }
+    if (sub_id == 0) {
+        dst->d    = scale;
+        dst->isum = isum;
+    }
+}
+
+// =============================================================================
+// Fused x_rot = FWHT_512(x * d_f16) -> Q8Blk16[dim/16] (Pass 13: 8-warp parallel quant)
 // =============================================================================
 __global__ void k_mul_fwht512_q8(
     const float* __restrict__ x,
@@ -611,42 +662,75 @@ __global__ void k_mul_fwht512_q8(
     float v1 = x[idx + 1] * __half2float(d[idx + 1]);
 
     fwht512_fast(v0, v1, s, tid);
+    quantize_s512_to_q8_parallel(s, out_q8 + blockIdx.x * 32, tid);
+}
 
-    // First 32 threads each quantize one 16-element block (32 * 16 = 512)
-    if (tid < 32) {
-        const float* p = s + tid * 16;
-        float amax = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            amax = fmaxf(amax, fabsf(p[i]));
-        }
-        float scale = amax / 127.0f;
-        float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+__global__ void k_mul_fwht512_q8_x4(
+    const float*  __restrict__ x,
+    const __half* __restrict__ d0,
+    const __half* __restrict__ d1,
+    const __half* __restrict__ d2,
+    const __half* __restrict__ d3,
+    Q8Blk16*      __restrict__ out_q8,
+    int n_blk16
+) {
+    __shared__ float s[512];
+    const int blk512 = blockIdx.x;
+    const int proj   = blockIdx.y; // 0..3
+    const int tid    = threadIdx.x;
+    const int idx    = blk512 * 512 + tid * 2;
+    const __half* dp = (proj == 0) ? d0 : (proj == 1) ? d1 : (proj == 2) ? d2 : d3;
 
-        Q8Blk16 blk;
-        blk.d = scale;
-        int32_t isum = 0;
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            uint32_t packed = 0;
-            #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                int qi = __float2int_rn(p[g * 4 + b] * inv_s);
-                qi = max(-127, min(127, qi));
-                isum += qi;
-                packed |= ((uint32_t)(uint8_t)(int8_t)qi << (b * 8));
-            }
-            blk.q[g] = (int32_t)packed;
-        }
-        blk.isum = isum;
-        out_q8[blockIdx.x * 32 + tid] = blk;
-    }
+    float v0 = x[idx]     * __half2float(dp[idx]);
+    float v1 = x[idx + 1] * __half2float(dp[idx + 1]);
+
+    fwht512_fast(v0, v1, s, tid);
+    quantize_s512_to_q8_parallel(s, out_q8 + proj * n_blk16 + blk512 * 32, tid);
+}
+
+__global__ void k_mul_fwht512_q8_x2(
+    const float*  __restrict__ x,
+    const __half* __restrict__ d0,
+    const __half* __restrict__ d1,
+    Q8Blk16*      __restrict__ out_q8,
+    int n_blk16
+) {
+    __shared__ float s[512];
+    const int blk512 = blockIdx.x;
+    const int proj   = blockIdx.y; // 0..1
+    const int tid    = threadIdx.x;
+    const int idx    = blk512 * 512 + tid * 2;
+    const __half* dp = (proj == 0) ? d0 : d1;
+
+    float v0 = x[idx]     * __half2float(dp[idx]);
+    float v1 = x[idx + 1] * __half2float(dp[idx + 1]);
+
+    fwht512_fast(v0, v1, s, tid);
+    quantize_s512_to_q8_parallel(s, out_q8 + proj * n_blk16 + blk512 * 32, tid);
 }
 
 void puli_mul_fwht512_q8(
     const float* d_x, const __half* d_d, Q8Blk16* d_q8_out, int dim, hipStream_t stream
 ) {
     k_mul_fwht512_q8<<<dim / 512, 256, 0, stream>>>(d_x, d_d, d_q8_out);
+}
+
+void puli_mul_fwht512_q8_x4(
+    const float* d_x,
+    const __half* d_d0, const __half* d_d1, const __half* d_d2, const __half* d_d3,
+    Q8Blk16* d_q8_out, int dim, hipStream_t stream
+) {
+    dim3 grid(dim / 512, 4);
+    k_mul_fwht512_q8_x4<<<grid, 256, 0, stream>>>(d_x, d_d0, d_d1, d_d2, d_d3, d_q8_out, dim / 16);
+}
+
+void puli_mul_fwht512_q8_x2(
+    const float* d_x,
+    const __half* d_d0, const __half* d_d1,
+    Q8Blk16* d_q8_out, int dim, hipStream_t stream
+) {
+    dim3 grid(dim / 512, 2);
+    k_mul_fwht512_q8_x2<<<grid, 256, 0, stream>>>(d_x, d_d0, d_d1, d_q8_out, dim / 16);
 }
 
 // Helper: simultaneous dot product of 2 PuliBlk128 (row0 & row1) sharing ONE load of xb[0..7]!
@@ -784,12 +868,12 @@ __global__ void k_gemv_ternary_sdot4(
         const uint4* src0 = reinterpret_cast<const uint4*>(b_0 + t0);
         const uint4* src1 = reinterpret_cast<const uint4*>(b_1 + t0);
         if (lane < n_v4) {
-            s_blk[wid][0][lane] = src0[lane];
-            s_blk[wid][1][lane] = src1[lane];
+            s_blk[wid][0][lane] = nt_load_u4(src0 + lane);
+            s_blk[wid][1][lane] = nt_load_u4(src1 + lane);
         }
         if (lane + 32 < n_v4) {
-            s_blk[wid][0][lane + 32] = src0[lane + 32];
-            s_blk[wid][1][lane + 32] = src1[lane + 32];
+            s_blk[wid][0][lane + 32] = nt_load_u4(src0 + lane + 32);
+            s_blk[wid][1][lane + 32] = nt_load_u4(src1 + lane + 32);
         }
         __builtin_amdgcn_wave_barrier();
 
@@ -876,10 +960,10 @@ __global__ void k_gemv_quad4_sdot4(
 
     // Each 64-weight block = 32 bytes = 2x uint4 = 4x Q8Blk16
     for (int blk = lane; blk < n_blocks64; blk += 32) {
-        const uint4 a0 = q0_v4[blk * 2 + 0];
-        const uint4 b0 = q0_v4[blk * 2 + 1];
-        const uint4 a1 = q1_v4[blk * 2 + 0];
-        const uint4 b1 = q1_v4[blk * 2 + 1];
+        const uint4 a0 = nt_load_u4(q0_v4 + blk * 2 + 0);
+        const uint4 b0 = nt_load_u4(q0_v4 + blk * 2 + 1);
+        const uint4 a1 = nt_load_u4(q1_v4 + blk * 2 + 0);
+        const uint4 b1 = nt_load_u4(q1_v4 + blk * 2 + 1);
 
         const float sc0 = __half2float(s0_r[blk]);
         const float sc1 = __half2float(s1_r[blk]);
@@ -966,8 +1050,8 @@ __global__ void k_gemv_int8_sdot4(
 
         #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
-            const uint4 w0 = q0_v4[base_b16 + sub];
-            const uint4 w1 = q1_v4[base_b16 + sub];
+            const uint4 w0 = nt_load_u4(q0_v4 + base_b16 + sub);
+            const uint4 w1 = nt_load_u4(q1_v4 + base_b16 + sub);
             const Q8Blk16 xb = x_q8[base_b16 + sub];
             int32_t d0 = 0, d1 = 0;
             d0 = __builtin_amdgcn_sudot4(true, (int32_t)w0.x, true, xb.q[0], d0, false);
@@ -1445,11 +1529,11 @@ __global__ void k_sample_topk_stage2(
         __syncthreads();
     }
 
+    __shared__ float probs[PULI_SAMPLE_MAX_K];
     if (tid == 0) {
         const float scale_cap = out_mult / softcap;
         const float inv_temp  = 1.0f / temperature;
         float max_l = tanhf(top_v[0] * scale_cap) * softcap;
-        float probs[PULI_SAMPLE_MAX_K];
         float sum = 0.0f;
         for (int i = 0; i < top_k; ++i) {
             float sc = tanhf(top_v[i] * scale_cap) * softcap;
@@ -1488,6 +1572,76 @@ void puli_sample_topk_topp_f32(
         d_stage_vals, d_stage_ids, PULI_SAMPLE_BLOCKS * top_k, top_k,
         temperature, top_p, out_mult, softcap, rand_u, d_out_tok
     );
+}
+
+__global__ void k_extract_topk_stage2(
+    const float* __restrict__ stage_vals,
+    const int*   __restrict__ stage_ids,
+    int n_cand,
+    int top_k,
+    float out_mult,
+    float softcap,
+    float* __restrict__ out_vals,
+    int*   __restrict__ out_ids
+) {
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_v[PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K];
+    __shared__ int   s_i[PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K];
+    __shared__ float s_wv[8];
+    __shared__ int   s_wi[8];
+
+    for (int i = tid; i < n_cand; i += 256) {
+        s_v[i] = stage_vals[i];
+        s_i[i] = stage_ids[i];
+    }
+    __syncthreads();
+
+    const float scale_cap = out_mult / softcap;
+    for (int pick = 0; pick < top_k; ++pick) {
+        float lv = -1e30f;
+        int   li = 0;
+        for (int i = tid; i < n_cand; i += 256) {
+            float cv = s_v[i];
+            if (cv > lv) { lv = cv; li = i; }
+        }
+        warp_reduce_max_idx(lv, li);
+        if (lane == 0) { s_wv[wid] = lv; s_wi[wid] = li; }
+        __syncthreads();
+
+        if (tid == 0) {
+            float gv = s_wv[0];
+            int   gi = s_wi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (s_wv[w] > gv) { gv = s_wv[w]; gi = s_wi[w]; }
+            }
+            out_vals[pick] = tanhf(gv * scale_cap) * softcap;
+            out_ids[pick]  = s_i[gi];
+            s_v[gi] = -1e30f;
+        }
+        __syncthreads();
+    }
+}
+
+void puli_extract_topk_batch_f32(
+    const float* d_logits, int vocab_size, int B, int top_k,
+    float out_mult, float softcap,
+    float* d_stage_vals, int* d_stage_ids,
+    float* d_out_vals, int* d_out_ids, hipStream_t stream
+) {
+    for (int b = 0; b < B; ++b) {
+        const float* row = d_logits + (size_t)b * vocab_size;
+        k_sample_topk_stage1<<<PULI_SAMPLE_BLOCKS, 256, 0, stream>>>(
+            row, vocab_size, top_k, d_stage_vals, d_stage_ids
+        );
+        k_extract_topk_stage2<<<1, 256, 0, stream>>>(
+            d_stage_vals, d_stage_ids, PULI_SAMPLE_BLOCKS * top_k, top_k,
+            out_mult, softcap, d_out_vals + (size_t)b * top_k, d_out_ids + (size_t)b * top_k
+        );
+    }
 }
 
 // =============================================================================
@@ -1935,7 +2089,7 @@ __global__ void k_gemm_ternary_wmma16(
                 if (rg >= M) rg = M - 1;
                 if (ld_c < 7) {
                     const uint4* src_v4 = reinterpret_cast<const uint4*>(blk_arr + (size_t)rg * n_blk128 + t0);
-                    s_w[wid][rl][ld_c] = src_v4[ld_c];
+                    s_w[wid][rl][ld_c] = nt_load_u4(src_v4 + ld_c);
                 }
                 if (ld_c < 4) {
                     s_sc[wid][rl][ld_c] = s[(size_t)rg * n_blk128 + t0 + ld_c];
@@ -2135,7 +2289,7 @@ __global__ void k_gemm_ternary_wmma128(
                 if (rg >= M) rg = M - 1;
                 if (ld_c < 7) {
                     const uint4* src_v4 = reinterpret_cast<const uint4*>(blk_arr + (size_t)rg * n_blk128 + t0);
-                    s_w[wid][rl][ld_c] = src_v4[ld_c];
+                    s_w[wid][rl][ld_c] = nt_load_u4(src_v4 + ld_c);
                 }
                 if (ld_c < 4) {
                     s_sc[wid][rl][ld_c] = s[(size_t)rg * n_blk128 + t0 + ld_c];
