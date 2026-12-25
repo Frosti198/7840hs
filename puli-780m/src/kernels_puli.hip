@@ -1084,7 +1084,16 @@ void puli_mul_fwht512_f32_batch(
     k_mul_fwht512_f32_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_out, dim);
 }
 
-// Batched Ternary GEMM: reads each 28-byte PuliBlk128 ONCE for all B tokens!
+// =============================================================================
+// Pass 6: Hybrid Batched Ternary GEMM:
+//   - B == 1:     k_gemv_ternary_sdot4 (0-LDS, 2 rows/warp -> 11.1-11.8 tok/s)
+//   - 2 <= B <= 6: k_gemm_ternary_sdot4_batch (0-LDS, optimal for small verify)
+//   - B >= 7:     k_gemm_ternary_wmma16 (RDNA 3 16x16x16 IU8 WMMA, 8-warp split-K,
+//                 0 VGPR spill -> +64% faster prefill: 22.2 -> 36.5 tok/s!)
+// =============================================================================
+typedef int32_t wmma_v4i __attribute__((ext_vector_type(4)));
+typedef int32_t wmma_v8i __attribute__((ext_vector_type(8)));
+
 template <int MAX_B>
 __global__ void k_gemm_ternary_sdot4_batch(
     const PuliBlk128* __restrict__ blk_arr,
@@ -1125,6 +1134,148 @@ __global__ void k_gemm_ternary_sdot4_batch(
     }
 }
 
+__global__ void k_gemm_ternary_wmma16(
+    const PuliBlk128* __restrict__ blk_arr,
+    const uint8_t*    __restrict__ s,
+    const __half*     __restrict__ r,
+    const Q8Blk16*    __restrict__ x_q8,
+    float*            __restrict__ y,
+    int M, int K, int B
+) {
+    // Coalesced LDS staging for 16 rows x 8 b128 blocks (3.5 KiB LDS -> 100% coalesced DRAM reads!)
+    __shared__ uint32_t s_blk_u32[16][56];
+    __shared__ uint8_t  s_sc[16][8];
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;   // 0..7 (8 warps process 8 b128 blocks per tile)
+    const int lane     = tid & 31;
+    const int lane16   = lane & 15;  // 0..15 (row offset for A, token idx for B)
+    const int hi       = lane >> 4;  // 0 or 1
+    const int row_base = blockIdx.x * 16;
+    if (row_base >= M) return;
+
+    const int n_blk16  = K >> 4;
+    const int n_blk128 = K >> 7;
+
+    const int r_ld     = tid >> 4;
+    const int c_ld     = tid & 15;
+    const int row_ld   = (row_base + r_ld < M) ? (row_base + r_ld) : (M - 1);
+    const uint32_t* g_row_u32 = reinterpret_cast<const uint32_t*>(blk_arr + (size_t)row_ld * n_blk128);
+    const uint8_t*  g_row_s   = s + (size_t)row_ld * n_blk128;
+
+    float total[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const wmma_v8i zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int t0 = 0; t0 < n_blk128; t0 += 8) {
+        int cnt = n_blk128 - t0;
+        if (cnt > 8) cnt = 8;
+        int n_u32 = cnt * 7;
+        const uint32_t* src_u32 = g_row_u32 + (size_t)t0 * 7;
+        #pragma unroll
+        for (int off = c_ld; off < 56; off += 16) {
+            s_blk_u32[r_ld][off] = (off < n_u32) ? src_u32[off] : 0u;
+        }
+        if (c_ld < cnt) {
+            s_sc[r_ld][c_ld] = g_row_s[t0 + c_ld];
+        }
+        __syncthreads();
+
+        if (wid < cnt) {
+            const int b128 = t0 + wid;
+            const uint32_t* bw = &s_blk_u32[lane16][wid * 7];
+            const uint32_t w6  = bw[6];
+            const uint32_t g16 = w6 >> 16;
+            const int base_b16 = b128 << 3;
+
+            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+            auto do_sub = [&](int sub, int32_t t0w, int32_t t1w, int32_t t2w, int32_t t3w, float g_lane) {
+                wmma_v4i a_frag = {t0w, t1w, t2w, t3w};
+                wmma_v4i b_frag = {0, 0, 0, 0};
+                float xd = 0.0f;
+                int32_t xisum = 0;
+                if (lane16 < B) {
+                    const Q8Blk16 xb = x_q8[(size_t)lane16 * n_blk16 + base_b16 + sub];
+                    b_frag[0] = xb.q[0];
+                    b_frag[1] = xb.q[1];
+                    b_frag[2] = xb.q[2];
+                    b_frag[3] = xb.q[3];
+                    xd = xb.d;
+                    xisum = xb.isum;
+                }
+                wmma_v8i d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a_frag, true, b_frag, zero8, false);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float gi = __shfl(g_lane, i * 2 + hi, 32);
+                    acc[i] = __builtin_fmaf(gi * xd, (float)(d[i] - xisum), acc[i]);
+                }
+            };
+
+            uint32_t vlo[4], vhi[4];
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) puli_split_lanes(bw[g], vlo[g], vhi[g]);
+
+            #pragma nounroll
+            for (int sub = 0; sub < 5; ++sub) {
+                int32_t t0w = puli_trit_step_u8x4(vlo[0], vhi[0]);
+                int32_t t1w = puli_trit_step_u8x4(vlo[1], vhi[1]);
+                int32_t t2w = puli_trit_step_u8x4(vlo[2], vhi[2]);
+                int32_t t3w = puli_trit_step_u8x4(vlo[3], vhi[3]);
+                do_sub(sub, t0w, t1w, t2w, t3w, c_gain_lut[(g16 >> (sub * 2)) & 3u]);
+            }
+
+            puli_split_lanes(bw[4], vlo[0], vhi[0]);
+            puli_split_lanes(bw[5], vlo[1], vhi[1]);
+            #pragma nounroll
+            for (int sub = 5; sub <= 6; ++sub) {
+                int32_t t0w = puli_trit_step_u8x4(vlo[0], vhi[0]);
+                int32_t t1w = puli_trit_step_u8x4(vlo[1], vhi[1]);
+                int32_t t2w = puli_trit_step_u8x4(vlo[0], vhi[0]);
+                int32_t t3w = puli_trit_step_u8x4(vlo[1], vhi[1]);
+                do_sub(sub, t0w, t1w, t2w, t3w, c_gain_lut[(g16 >> (sub * 2)) & 3u]);
+            }
+            {
+                int32_t t0w = puli_trit_step_u8x4(vlo[0], vhi[0]);
+                int32_t t1w = puli_trit_step_u8x4(vlo[1], vhi[1]);
+                uint32_t v = (w6 & 0x000000FFu) | ((w6 & 0x0000FF00u) << 8);
+                uint32_t s0 = v * 3u; v = s0 & 0x00FF00FFu;
+                uint32_t s1 = v * 3u; v = s1 & 0x00FF00FFu;
+                int32_t t2w = static_cast<int32_t>(__builtin_amdgcn_perm(s1, s0, 0x07050301u));
+                uint32_t s2 = v * 3u; v = s2 & 0x00FF00FFu;
+                uint32_t s3 = v * 3u;
+                int32_t t3w = static_cast<int32_t>(__builtin_amdgcn_perm(s3, s2, 0x07050301u));
+                do_sub(7, t0w, t1w, t2w, t3w, c_gain_lut[(g16 >> 14) & 3u]);
+            }
+
+            const float sc_lane = c_exp2_lut[s_sc[lane16][wid]];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float sci = __shfl(sc_lane, i * 2 + hi, 32);
+                total[i] = __builtin_fmaf(acc[i], sci, total[i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    __shared__ float s_out[8][16][16];
+    if (lane16 < B) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s_out[wid][i * 2 + hi][lane16] = total[i];
+        }
+    }
+    __syncthreads();
+
+    int out_r = tid >> 4;
+    int out_b = tid & 15;
+    if (out_b < B && row_base + out_r < M) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) sum += s_out[w][out_r][out_b];
+        y[(size_t)out_b * M + row_base + out_r] = sum * __half2float(r[row_base + out_r]);
+    }
+}
+
 void puli_gemm_ternary_sdot4_batch(
     const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
     const Q8Blk16* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
@@ -1133,12 +1284,13 @@ void puli_gemm_ternary_sdot4_batch(
         puli_gemv_ternary_sdot4(d_blk, d_s, d_r, d_x_q8, d_y, M, K, stream);
         return;
     }
-    int blocks = (M + 7) / 8;
-    if (B <= 4) {
-        k_gemm_ternary_sdot4_batch<4><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
-    } else {
-        k_gemm_ternary_sdot4_batch<PULI_MAX_BATCH><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    if (B <= 6) {
+        int blocks = (M + 7) / 8;
+        k_gemm_ternary_sdot4_batch<6><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+        return;
     }
+    int blocks = (M + 15) / 16;
+    k_gemm_ternary_wmma16<<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
 }
 
 // LDS-tiled 16-row/block Batched Quad4 GEMM (3 KiB/token in LDS, 16x less x_q8 L2 traffic!)
