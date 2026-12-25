@@ -126,6 +126,7 @@ public:
 private:
     void* gpu_alloc(size_t nbytes);
     void* gpu_upload(const void* src, size_t nbytes);
+    void* gpu_upload_async(const void* src, size_t nbytes);
     void emit_step_kernels(bool compute_logits, hipStream_t stream);
     void build_graphs();
     int sample_from_logits(const GenerateParams& params, uint64_t& rng_state);

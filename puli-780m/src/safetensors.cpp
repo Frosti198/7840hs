@@ -36,6 +36,12 @@ SafeTensorsFile& SafeTensorsFile::operator=(SafeTensorsFile&& o) noexcept {
     return *this;
 }
 
+void SafeTensorsFile::prefetch() const {
+    if (map_ && file_size_) {
+        (void)madvise(map_, file_size_, MADV_WILLNEED);
+    }
+}
+
 void SafeTensorsFile::close() {
     if (map_ && file_size_) {
         munmap(map_, file_size_);

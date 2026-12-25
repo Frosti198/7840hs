@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -839,6 +840,8 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
         tv.tv_sec = 15;
         tv.tv_usec = 0;
         ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        int nodelay = 1;
+        ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         std::string raw;
         char buf[8192];
@@ -1014,15 +1017,27 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                             if (!emit_text_delta(field, seg)) return false;
                             break;
                         }
+                        // Pass 16: Zero-delay smart SSE flush — only hold back from '<' in trailing 24 bytes!
                         constexpr size_t KEEP = 24;
-                        if (buf_str.size() > KEEP) {
-                            size_t safe = buf_str.size() - KEEP;
-                            while (safe > 0 && ((unsigned char)buf_str[safe] & 0xC0) == 0x80) safe--;
-                            if (safe > 0) {
-                                std::string seg = buf_str.substr(0, safe);
-                                buf_str.erase(0, safe);
-                                if (!emit_text_delta(field, seg)) return false;
+                        size_t tail_start = (buf_str.size() > KEEP) ? (buf_str.size() - KEEP) : 0;
+                        size_t lt_pos = buf_str.find('<', tail_start);
+                        size_t safe = (lt_pos != std::string::npos) ? lt_pos : buf_str.size();
+                        // Never split a multi-byte UTF-8 sequence at the end of safe
+                        if (safe > 0 && safe == buf_str.size()) {
+                            size_t c = safe;
+                            while (c > 0 && ((unsigned char)buf_str[c - 1] & 0xC0) == 0x80) c--;
+                            if (c > 0) {
+                                unsigned char lead = (unsigned char)buf_str[c - 1];
+                                size_t need = (lead < 0x80) ? 1 : ((lead & 0xE0) == 0xC0) ? 2 : ((lead & 0xF0) == 0xE0) ? 3 : 4;
+                                if (safe - (c - 1) < need) safe = c - 1;
                             }
+                        } else {
+                            while (safe > 0 && ((unsigned char)buf_str[safe] & 0xC0) == 0x80) safe--;
+                        }
+                        if (safe > 0) {
+                            std::string seg = buf_str.substr(0, safe);
+                            buf_str.erase(0, safe);
+                            if (!emit_text_delta(field, seg)) return false;
                         }
                         break;
                     } else { // state == 3 (TOOL)

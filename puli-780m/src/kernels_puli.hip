@@ -3068,6 +3068,115 @@ __global__ void k_gemm_quad4_sdot4_batch_lds(
     }
 }
 
+// Pass 16: Single-launch 16M x 128N (1x8 warps) RDNA 3 IU8 WMMA16 Batched Quad4 GEMM
+// Reads each weight block64 ONCE across up to 128 tokens (vs 8x in chunk=16 sdot4), 12.6 KiB LDS -> 4 WGs/CU!
+__global__ void k_gemm_quad4_wmma(
+    const uint8_t* __restrict__ q,
+    const __half*  __restrict__ s,
+    const Q8Blk16* __restrict__ x_q8,
+    float*         __restrict__ y,
+    int M, int K, int B
+) {
+    __shared__ uint4 s_q4[16][2];      // 512 B
+    __shared__ float s_sc[16];         // 64 B
+    __shared__ uint4 s_xq[4][128];     // 8 KiB (16B-aligned ds_load_b128)
+    __shared__ float s_xd[4][128];     // 2 KiB
+    __shared__ float s_xbias[4][128];  // 2 KiB
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;     // 0..7 (each warp handles 16 tokens)
+    const int lane     = tid & 31;
+    const int hi       = lane >> 4;    // 0..1
+    const int lane16   = lane & 15;    // 0..15
+    const int row_base = blockIdx.x * 16;
+    const int tok_base = wid * 16;
+    const int tok      = tok_base + lane16;
+
+    const int n_blk16    = K >> 4;
+    const int n_blocks64 = K >> 6;
+
+    float total[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) total[i] = 0.0f;
+
+    for (int blk = 0; blk < n_blocks64; ++blk) {
+        if (tid < 32) {
+            int r = tid >> 1;
+            int c = tid & 1;
+            int row = row_base + r;
+            s_q4[r][c] = (row < M)
+                ? reinterpret_cast<const uint4*>(q + (size_t)row * (K >> 1))[blk * 2 + c]
+                : make_uint4(0, 0, 0, 0);
+        }
+        if (tid < 16) {
+            int row = row_base + tid;
+            s_sc[tid] = (row < M) ? __half2float(s[(size_t)row * n_blocks64 + blk]) : 0.0f;
+        }
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int idx = it * 256 + tid;
+            int t   = idx >> 2;
+            int sub = idx & 3;
+            if (t < B) {
+                const Q8Blk16 xb = x_q8[(size_t)t * n_blk16 + (blk << 2) + sub];
+                s_xq[sub][t]    = make_uint4((uint32_t)xb.q[0], (uint32_t)xb.q[1], (uint32_t)xb.q[2], (uint32_t)xb.q[3]);
+                s_xd[sub][t]    = xb.d;
+                s_xbias[sub][t] = 7.5f * (float)xb.isum;
+            } else {
+                s_xq[sub][t]    = make_uint4(0, 0, 0, 0);
+                s_xd[sub][t]    = 0.0f;
+                s_xbias[sub][t] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (tok_base < B) {
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(s_q4[lane16]);
+            float sc_lane = s_sc[lane16];
+            float sc[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sc[i] = __shfl(sc_lane, i * 2 + hi, 32);
+
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const uint32_t p_lo = w[sub * 2 + 0];
+                const uint32_t p_hi = w[sub * 2 + 1];
+                wmma_v4i a_frag = {
+                    unpack_nibbles_4(p_lo & 0xFFFFu),
+                    unpack_nibbles_4(p_lo >> 16),
+                    unpack_nibbles_4(p_hi & 0xFFFFu),
+                    unpack_nibbles_4(p_hi >> 16)
+                };
+                uint4 bx = s_xq[sub][tok];
+                wmma_v4i b_frag = {(int32_t)bx.x, (int32_t)bx.y, (int32_t)bx.z, (int32_t)bx.w};
+                wmma_v8i d_acc  = {0, 0, 0, 0, 0, 0, 0, 0};
+                d_acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a_frag, true, b_frag, d_acc, false);
+
+                const float xd   = s_xd[sub][tok];
+                const float bias = s_xbias[sub][tok];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[i] = __builtin_fmaf(xd, (float)d_acc[i] - bias, acc[i]);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                total[i] = __builtin_fmaf(acc[i], sc[i], total[i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tok < B) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int row = row_base + i * 2 + hi;
+            if (row < M) y[(size_t)tok * M + row] = total[i];
+        }
+    }
+}
+
 void puli_gemm_quad4_sdot4_batch(
     const uint8_t* d_q, const __half* d_s, const Q8Blk16* d_x_q8,
     float* d_y, int M, int K, int B, hipStream_t stream
@@ -3077,20 +3186,22 @@ void puli_gemm_quad4_sdot4_batch(
         return;
     }
     int blocks = (M + 15) / 16;
-    int done = 0;
-    while (done < B) {
-        int chunk = B - done;
-        if (chunk > 16) chunk = 16;
-        const Q8Blk16* x_off = d_x_q8 + (size_t)done * (K >> 4);
-        float*         y_off = d_y    + (size_t)done * M;
-        if (chunk <= 4) {
-            k_gemm_quad4_sdot4_batch_lds<4><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
-        } else if (chunk <= 8) {
-            k_gemm_quad4_sdot4_batch_lds<8><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
-        } else {
-            k_gemm_quad4_sdot4_batch_lds<16><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
+    if (B >= 8) {
+        int done = 0;
+        while (done < B) {
+            int chunk = B - done;
+            if (chunk > 128) chunk = 128;
+            const Q8Blk16* x_off = d_x_q8 + (size_t)done * (K >> 4);
+            float*         y_off = d_y    + (size_t)done * M;
+            k_gemm_quad4_wmma<<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
+            done += chunk;
         }
-        done += chunk;
+        return;
+    }
+    if (B <= 4) {
+        k_gemm_quad4_sdot4_batch_lds<4><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+    } else {
+        k_gemm_quad4_sdot4_batch_lds<8><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
     }
 }
 
@@ -3180,6 +3291,103 @@ __global__ void k_gemm_int8_sdot4_batch_lds(
     }
 }
 
+// Pass 16: Single-launch 16M x 128N (1x8 warps) RDNA 3 IU8 WMMA16 Batched Int8 GEMM (11 KiB LDS -> 4 WGs/CU!)
+__global__ void k_gemm_int8_wmma(
+    const int8_t*  __restrict__ q,
+    const __half*  __restrict__ s,
+    const Q8Blk16* __restrict__ x_q8,
+    float*         __restrict__ y,
+    int M, int K, int B
+) {
+    __shared__ uint4 s_i8[16][4];   // 1 KiB
+    __shared__ float s_sc[16];      // 64 B
+    __shared__ uint4 s_xq[4][128];  // 8 KiB
+    __shared__ float s_xd[4][128];  // 2 KiB
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int hi       = lane >> 4;
+    const int lane16   = lane & 15;
+    const int row_base = blockIdx.x * 16;
+    const int tok_base = wid * 16;
+    const int tok      = tok_base + lane16;
+
+    const int n_blk16    = K >> 4;
+    const int n_blocks64 = K >> 6;
+
+    float total[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) total[i] = 0.0f;
+
+    for (int blk = 0; blk < n_blocks64; ++blk) {
+        if (tid < 64) {
+            int r = tid >> 2;
+            int c = tid & 3;
+            int row = row_base + r;
+            s_i8[r][c] = (row < M)
+                ? reinterpret_cast<const uint4*>(q + (size_t)row * K)[(blk << 2) + c]
+                : make_uint4(0, 0, 0, 0);
+        }
+        if (tid < 16) {
+            int row = row_base + tid;
+            s_sc[tid] = (row < M) ? __half2float(s[(size_t)row * n_blocks64 + blk]) : 0.0f;
+        }
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int idx = it * 256 + tid;
+            int t   = idx >> 2;
+            int sub = idx & 3;
+            if (t < B) {
+                const Q8Blk16 xb = x_q8[(size_t)t * n_blk16 + (blk << 2) + sub];
+                s_xq[sub][t] = make_uint4((uint32_t)xb.q[0], (uint32_t)xb.q[1], (uint32_t)xb.q[2], (uint32_t)xb.q[3]);
+                s_xd[sub][t] = xb.d;
+            } else {
+                s_xq[sub][t] = make_uint4(0, 0, 0, 0);
+                s_xd[sub][t] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (tok_base < B) {
+            float sc_lane = s_sc[lane16];
+            float sc[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sc[i] = __shfl(sc_lane, i * 2 + hi, 32);
+
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                uint4 ax = s_i8[lane16][sub];
+                uint4 bx = s_xq[sub][tok];
+                wmma_v4i a_frag = {(int32_t)ax.x, (int32_t)ax.y, (int32_t)ax.z, (int32_t)ax.w};
+                wmma_v4i b_frag = {(int32_t)bx.x, (int32_t)bx.y, (int32_t)bx.z, (int32_t)bx.w};
+                wmma_v8i d_acc  = {0, 0, 0, 0, 0, 0, 0, 0};
+                d_acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_frag, true, b_frag, d_acc, false);
+
+                const float xd = s_xd[sub][tok];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[i] = __builtin_fmaf(xd, (float)d_acc[i], acc[i]);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                total[i] = __builtin_fmaf(acc[i], sc[i], total[i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tok < B) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int row = row_base + i * 2 + hi;
+            if (row < M) y[(size_t)tok * M + row] = total[i];
+        }
+    }
+}
+
 void puli_gemm_int8_sdot4_batch(
     const int8_t* d_q, const __half* d_s, const Q8Blk16* d_x_q8,
     float* d_y, int M, int K, int B, hipStream_t stream
@@ -3189,20 +3397,22 @@ void puli_gemm_int8_sdot4_batch(
         return;
     }
     int blocks = (M + 15) / 16;
-    int done = 0;
-    while (done < B) {
-        int chunk = B - done;
-        if (chunk > 16) chunk = 16;
-        const Q8Blk16* x_off = d_x_q8 + (size_t)done * (K >> 4);
-        float*         y_off = d_y    + (size_t)done * M;
-        if (chunk <= 4) {
-            k_gemm_int8_sdot4_batch_lds<4><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
-        } else if (chunk <= 8) {
-            k_gemm_int8_sdot4_batch_lds<8><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
-        } else {
-            k_gemm_int8_sdot4_batch_lds<16><<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
+    if (B >= 8) {
+        int done = 0;
+        while (done < B) {
+            int chunk = B - done;
+            if (chunk > 128) chunk = 128;
+            const Q8Blk16* x_off = d_x_q8 + (size_t)done * (K >> 4);
+            float*         y_off = d_y    + (size_t)done * M;
+            k_gemm_int8_wmma<<<blocks, 256, 0, stream>>>(d_q, d_s, x_off, y_off, M, K, chunk);
+            done += chunk;
         }
-        done += chunk;
+        return;
+    }
+    if (B <= 4) {
+        k_gemm_int8_sdot4_batch_lds<4><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
+    } else {
+        k_gemm_int8_sdot4_batch_lds<8><<<blocks, 256, 0, stream>>>(d_q, d_s, d_x_q8, d_y, M, K, B);
     }
 }
 

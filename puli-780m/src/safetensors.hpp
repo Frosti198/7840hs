@@ -23,6 +23,7 @@ public:
     SafeTensorsFile& operator=(SafeTensorsFile&& other) noexcept;
 
     bool open(const std::string& path);
+    void prefetch() const;
     void close();
 
     bool has(const std::string& name) const;

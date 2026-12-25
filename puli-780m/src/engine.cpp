@@ -41,6 +41,12 @@ void* PuliEngine::gpu_upload(const void* src, size_t nbytes) {
     return ptr;
 }
 
+void* PuliEngine::gpu_upload_async(const void* src, size_t nbytes) {
+    void* ptr = gpu_alloc(nbytes);
+    HIP_CHECK(hipMemcpyAsync(ptr, src, nbytes, hipMemcpyHostToDevice, stream_));
+    return ptr;
+}
+
 bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph, bool h2o_kv, int h2o_slots, bool int8_kv) {
     auto t0 = std::chrono::steady_clock::now();
     max_ctx_ = max_ctx;
@@ -56,58 +62,84 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
     // 1. Load scales.st (all layer norms, .d vectors, and .s scales)
     SafeTensorsFile scales_st;
     if (!scales_st.open(model_dir + "/scales.st")) return false;
+    scales_st.prefetch();
 
     // 2. Load embedding.st
     {
         SafeTensorsFile emb_st;
         if (!emb_st.open(model_dir + "/embedding.st")) return false;
+        emb_st.prefetch();
         const std::string k = "model.language_model.embed_tokens.weight";
-        d_emb_q_ = static_cast<uint8_t*>(gpu_upload(emb_st.data(k + ".q"), emb_st.info(k + ".q").nbytes));
-        d_emb_s_ = static_cast<__half*>(gpu_upload(emb_st.data(k + ".s"), emb_st.info(k + ".s").nbytes));
-        d_emb_d_ = static_cast<__half*>(gpu_upload(emb_st.data(k + ".d"), emb_st.info(k + ".d").nbytes));
+        d_emb_q_ = static_cast<uint8_t*>(gpu_upload_async(emb_st.data(k + ".q"), emb_st.info(k + ".q").nbytes));
+        d_emb_s_ = static_cast<__half*>(gpu_upload_async(emb_st.data(k + ".s"), emb_st.info(k + ".s").nbytes));
+        d_emb_d_ = static_cast<__half*>(gpu_upload_async(emb_st.data(k + ".d"), emb_st.info(k + ".d").nbytes));
+        HIP_CHECK(hipStreamSynchronize(stream_));
     }
 
     // 3. Load head.st
     {
         SafeTensorsFile head_st;
         if (!head_st.open(model_dir + "/head.st")) return false;
+        head_st.prefetch();
         const std::string nk = "model.language_model.norm.weight";
-        d_final_norm_ = static_cast<hip_bfloat16*>(gpu_upload(head_st.data(nk), head_st.info(nk).nbytes));
+        d_final_norm_ = static_cast<hip_bfloat16*>(gpu_upload_async(head_st.data(nk), head_st.info(nk).nbytes));
 
         const std::string hk = "lm_head.weight";
-        head_.q = gpu_upload(head_st.data(hk + ".q"), head_st.info(hk + ".q").nbytes);
-        head_.s = static_cast<__half*>(gpu_upload(head_st.data(hk + ".s"), head_st.info(hk + ".s").nbytes));
-        head_.d = static_cast<__half*>(gpu_upload(head_st.data(hk + ".d"), head_st.info(hk + ".d").nbytes));
+        head_.q = gpu_upload_async(head_st.data(hk + ".q"), head_st.info(hk + ".q").nbytes);
+        head_.s = static_cast<__half*>(gpu_upload_async(head_st.data(hk + ".s"), head_st.info(hk + ".s").nbytes));
+        head_.d = static_cast<__half*>(gpu_upload_async(head_st.data(hk + ".d"), head_st.info(hk + ".d").nbytes));
         head_.M = PuliConfig::VOCAB;
         head_.K = PuliConfig::HIDDEN;
         head_.is_int8 = false;
+        HIP_CHECK(hipStreamSynchronize(stream_));
     }
 
-    // Temporary reusable GPU buffers for 5-trit + g -> PuliBlk128 repack
-    uint8_t* d_repack_q5 = nullptr;
-    uint8_t* d_repack_g  = nullptr;
-    HIP_CHECK(hipMalloc(&d_repack_q5, 32 * 1024 * 1024));
-    HIP_CHECK(hipMalloc(&d_repack_g,   4 * 1024 * 1024));
+    // Pass 16: 6-slot per-layer repack staging -> 0 mid-layer syncs + async prefetch of next layer!
+    static constexpr int REPACK_SLOTS = 6;
+    uint8_t* d_repack_q5[REPACK_SLOTS] = {};
+    uint8_t* d_repack_g[REPACK_SLOTS]  = {};
+    for (int r = 0; r < REPACK_SLOTS; ++r) {
+        HIP_CHECK(hipMalloc(&d_repack_q5[r], 32 * 1024 * 1024));
+        HIP_CHECK(hipMalloc(&d_repack_g[r],   4 * 1024 * 1024));
+    }
+    auto free_repack = [&]() {
+        for (int r = 0; r < REPACK_SLOTS; ++r) {
+            if (d_repack_q5[r]) (void)hipFree(d_repack_q5[r]);
+            if (d_repack_g[r])  (void)hipFree(d_repack_g[r]);
+        }
+    };
 
-    // 4. Load 52 layers
-    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+    auto open_layer = [&](int idx, SafeTensorsFile& out) -> bool {
         char fname[64];
-        std::snprintf(fname, sizeof(fname), "/layer-%02d.st", i);
-        SafeTensorsFile lst;
-        if (!lst.open(model_dir + fname)) { (void)hipFree(d_repack_q5); (void)hipFree(d_repack_g); return false; }
+        std::snprintf(fname, sizeof(fname), "/layer-%02d.st", idx);
+        if (!out.open(model_dir + fname)) return false;
+        out.prefetch();
+        return true;
+    };
+
+    SafeTensorsFile cur_lst, next_lst;
+    if (!open_layer(0, cur_lst)) { free_repack(); return false; }
+
+    // 4. Load 52 layers (overlaps NVMe prefetch of layer i+1 with async H2D + GPU repack of layer i!)
+    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+        if (i + 1 < PuliConfig::NUM_LAYERS) {
+            if (!open_layer(i + 1, next_lst)) { free_repack(); return false; }
+        }
+        auto& lst = cur_lst;
 
         std::string pfx = std::to_string(i) + ".";
         auto& L = layers_[i];
 
         auto load_norm = [&](const std::string& name) -> hip_bfloat16* {
             std::string sk = pfx + name + ".weight";
-            return static_cast<hip_bfloat16*>(gpu_upload(scales_st.data(sk), scales_st.info(sk).nbytes));
+            return static_cast<hip_bfloat16*>(gpu_upload_async(scales_st.data(sk), scales_st.info(sk).nbytes));
         };
         L.input_norm     = load_norm("input_layernorm");
         L.post_attn_norm = load_norm("post_attention_layernorm");
         L.pre_ffn_norm   = load_norm("pre_feedforward_layernorm");
         L.post_ffn_norm  = load_norm("post_feedforward_layernorm");
 
+        int rslot = 0;
         auto load_ternary = [&](const std::string& name, int M, int K) -> TernaryMat {
             TernaryMat tm;
             tm.M = M;
@@ -116,15 +148,15 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
             std::string sk = pfx + lk;
             const auto& qi = lst.info(lk + ".q");
             const auto& gi = lst.info(lk + ".g");
-            HIP_CHECK(hipMemcpyAsync(d_repack_q5, lst.data(lk + ".q"), qi.nbytes, hipMemcpyHostToDevice, stream_));
-            HIP_CHECK(hipMemcpyAsync(d_repack_g,  lst.data(lk + ".g"), gi.nbytes, hipMemcpyHostToDevice, stream_));
+            int s_idx = rslot++;
+            HIP_CHECK(hipMemcpyAsync(d_repack_q5[s_idx], lst.data(lk + ".q"), qi.nbytes, hipMemcpyHostToDevice, stream_));
+            HIP_CHECK(hipMemcpyAsync(d_repack_g[s_idx],  lst.data(lk + ".g"), gi.nbytes, hipMemcpyHostToDevice, stream_));
             size_t blk_bytes = (size_t)M * (size_t)(K >> 7) * sizeof(PuliBlk128);
             tm.blk = static_cast<PuliBlk128*>(gpu_alloc(blk_bytes));
-            puli_repack_ternary_5toblk128(d_repack_q5, d_repack_g, tm.blk, M, K, stream_);
-            HIP_CHECK(hipStreamSynchronize(stream_));
-            tm.r = static_cast<__half*>(gpu_upload(lst.data(lk + ".r"), lst.info(lk + ".r").nbytes));
-            tm.s = static_cast<uint8_t*>(gpu_upload(scales_st.data(sk + ".s"), scales_st.info(sk + ".s").nbytes));
-            tm.d = static_cast<__half*>(gpu_upload(scales_st.data(sk + ".d"), scales_st.info(sk + ".d").nbytes));
+            puli_repack_ternary_5toblk128(d_repack_q5[s_idx], d_repack_g[s_idx], tm.blk, M, K, stream_);
+            tm.r = static_cast<__half*>(gpu_upload_async(lst.data(lk + ".r"), lst.info(lk + ".r").nbytes));
+            tm.s = static_cast<uint8_t*>(gpu_upload_async(scales_st.data(sk + ".s"), scales_st.info(sk + ".s").nbytes));
+            tm.d = static_cast<__half*>(gpu_upload_async(scales_st.data(sk + ".d"), scales_st.info(sk + ".d").nbytes));
             return tm;
         };
 
@@ -136,9 +168,9 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
             std::string sk = pfx + lk;
             const auto& qi = lst.info(lk + ".q");
             qm.is_int8 = (qi.dtype == "I8");
-            qm.q = gpu_upload(lst.data(lk + ".q"), qi.nbytes);
-            qm.s = static_cast<__half*>(gpu_upload(scales_st.data(sk + ".s"), scales_st.info(sk + ".s").nbytes));
-            qm.d = static_cast<__half*>(gpu_upload(scales_st.data(sk + ".d"), scales_st.info(sk + ".d").nbytes));
+            qm.q = gpu_upload_async(lst.data(lk + ".q"), qi.nbytes);
+            qm.s = static_cast<__half*>(gpu_upload_async(scales_st.data(sk + ".s"), scales_st.info(sk + ".s").nbytes));
+            qm.d = static_cast<__half*>(gpu_upload_async(scales_st.data(sk + ".d"), scales_st.info(sk + ".d").nbytes));
             return qm;
         };
 
@@ -151,6 +183,10 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
         L.mlp_gate  = load_ternary("mlp.gate_proj", PuliConfig::INTER, PuliConfig::HIDDEN);
         L.mlp_up    = load_ternary("mlp.up_proj", PuliConfig::INTER, PuliConfig::HIDDEN);
         L.mlp_down  = load_ternary("mlp.down_proj", PuliConfig::HIDDEN, PuliConfig::INTER);
+
+        // Single sync per layer before cur_lst unmaps and moves to next_lst
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        cur_lst = std::move(next_lst);
 
         // Allocate KV cache:
         // - fp16 mode: linear max_ctx_ for ALL 52 layers (416 MiB @ 8192 ctx) so KV prefix caching
@@ -186,8 +222,7 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
     }
 
     // Free temporary repack buffers
-    HIP_CHECK(hipFree(d_repack_q5));
-    HIP_CHECK(hipFree(d_repack_g));
+    free_repack();
 
     // 5. Scratch buffers (sized for PULI_MAX_BATCH=64; d_rot_ & d_mup_ removed in Pass 11 -> -10.22 MiB)
     d_x_      = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::HIDDEN * sizeof(float)));
@@ -770,8 +805,8 @@ void PuliEngine::save_prefix_slot() {
     }
     size_t total_bytes = int8_kv_ ? (total_elems * sizeof(int8_t) + total_scales * sizeof(__half))
                                   : (total_elems * sizeof(__half));
-    // Cap per-slot host RAM at 512 MiB
-    if (total_bytes > (512ULL << 20)) return;
+    // Cap per-slot host RAM at 1024 MiB (fits full 32K INT8 KV = 845 MiB!)
+    if (total_bytes > (1024ULL << 20)) return;
 
     // Reuse slot with identical token prefix or evict LRU
     int target = -1;
