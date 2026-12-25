@@ -931,32 +931,75 @@ GenerateStats PuliEngine::generate(
     auto tp1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
-    // History for longest-match (6..3-gram) prompt lookup speculative decoding (0 extra VRAM!)
-    std::vector<int> history = prompt_ids;
+    // Pass 16 (Track 2B): O(1) LZ77 3-gram suffix hash index + longest-match (12..3-gram) + ATEM structural drafter (0 VRAM!)
+    static constexpr uint32_t SPEC_HASH_BITS = 16;
+    static constexpr uint32_t SPEC_HASH_SIZE = 1u << SPEC_HASH_BITS;
+    auto hash3 = [](int a, int b, int c) -> uint32_t {
+        uint32_t h = (uint32_t)a * 2654435761u ^ ((uint32_t)b * 2246822519u) ^ ((uint32_t)c * 3266489917u);
+        return h >> (32 - SPEC_HASH_BITS);
+    };
+    std::vector<int>     history;
+    std::vector<int32_t> prev_pos;
+    std::vector<int32_t> head(SPEC_HASH_SIZE, -1);
+    history.reserve(prompt_ids.size() + (size_t)params.max_tokens + 16);
+    prev_pos.reserve(prompt_ids.size() + (size_t)params.max_tokens + 16);
+
+    auto push_hist = [&](int t) {
+        history.push_back(t);
+        prev_pos.push_back(-1);
+        const size_t n = history.size();
+        if (n >= 3) {
+            const size_t idx = n - 3;
+            const uint32_t h = hash3(history[idx], history[idx + 1], history[idx + 2]);
+            prev_pos[idx] = head[h];
+            head[h] = (int32_t)idx;
+        }
+    };
+    for (int t : prompt_ids) push_hist(t);
+
     auto find_ngram_draft = [&](int max_draft) -> std::vector<int> {
         const size_t n = history.size();
-        for (int gram = 6; gram >= 3; --gram) {
-            if (n < (size_t)gram + 1) continue;
-            // Search backwards for most recent match of last `gram` tokens
-            for (size_t p = n - gram - 1; ; --p) {
-                bool ok = true;
-                for (int k = 0; k < gram; ++k) {
-                    if (history[p + k] != history[n - gram + k]) { ok = false; break; }
+        if (n >= 4) {
+            const int a = history[n - 3], b = history[n - 2], c = history[n - 1];
+            const uint32_t h = hash3(a, b, c);
+            int32_t best_p = -1;
+            int best_len = 0;
+            int hops = 0;
+            for (int32_t p = head[h]; p >= 0 && hops < 32; p = prev_pos[p], ++hops) {
+                if ((size_t)p + 3 >= n) continue; // skip self or no continuation
+                if (history[p] != a || history[p + 1] != b || history[p + 2] != c) continue;
+                int mlen = 3;
+                while (mlen < 12 && (size_t)p >= (size_t)(mlen - 2) && n >= (size_t)(mlen + 1)) {
+                    if (history[(size_t)p + 2 - mlen] != history[n - 1 - mlen]) break;
+                    ++mlen;
                 }
-                if (ok) {
-                    std::vector<int> draft;
-                    for (int d = 0; d < max_draft && p + gram + d < n; ++d) {
-                        int cand = history[p + gram + d];
-                        if (cand == 200001 || cand == 200008) break;
-                        draft.push_back(cand);
-                    }
-                    if (!draft.empty()) return draft;
+                if (mlen > best_len) {
+                    best_len = mlen;
+                    best_p = p;
+                    if (best_len >= 12) break;
                 }
-                if (p == 0) break;
             }
+            if (best_p >= 0) {
+                std::vector<int> draft;
+                draft.reserve(max_draft);
+                for (int d = 0; d < max_draft && (size_t)best_p + 3 + d < n; ++d) {
+                    int cand = history[(size_t)best_p + 3 + d];
+                    if (cand == 200001 || cand == 200008) break;
+                    draft.push_back(cand);
+                }
+                if (!draft.empty()) return draft;
+            }
+        }
+        // ATEM structural framing drafter: <|eom|> (200007) -> <|start|>assistant to=user<|message|>
+        if (n >= 1 && history.back() == 200007 && max_draft >= 4) {
+            static constexpr int ATEM_USER[6] = {200022, 140680, 328, 41, 1556, 200023};
+            int cnt = std::min(max_draft, 6);
+            return std::vector<int>(ATEM_USER, ATEM_USER + cnt);
         }
         return {};
     };
+
+    int cur_max_d = 8; // Adaptive draft length controller (4..15)
 
     uint64_t rng = params.seed ? params.seed : 42;
     auto td0 = std::chrono::steady_clock::now();
@@ -968,7 +1011,7 @@ GenerateStats PuliEngine::generate(
             need_first_emit = false;
             if (params.temperature > 0.0f) tok = sample_from_logits(params, rng);
             if (tok == 200001 || tok == 200008) break;
-            history.push_back(tok);
+            push_hist(tok);
             st.generated_tokens++;
             step++;
             if (!on_token(tok)) break;
@@ -999,7 +1042,7 @@ GenerateStats PuliEngine::generate(
                 for (int j = 0; j < B && step < params.max_tokens; ++j) {
                     int pt = preds[j];
                     if (pt == 200001 || pt == 200008) { stopped = true; break; }
-                    history.push_back(pt);
+                    push_hist(pt);
                     st.generated_tokens++;
                     step++;
                     tok = pt;
@@ -1021,10 +1064,10 @@ GenerateStats PuliEngine::generate(
             }
         }
 
-        // Path B: Pass 13 Zero-VRAM Longest-Match Speculative Decode (greedy AND temp>0 Leviathan exact!)
+        // Path B: Pass 16 Zero-VRAM O(1) Suffix-Hash + Adaptive Draft + ATEM Framing (greedy AND temp>0 Leviathan exact!)
         const bool can_spec_sample = (params.temperature <= 0.0f) || (params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K);
         if (!use_dflash && params.speculative && can_spec_sample && (params.max_tokens - step) >= 2) {
-            int max_d = std::min(12, params.max_tokens - step - 1);
+            int max_d = std::min(cur_max_d, params.max_tokens - step - 1);
             auto draft = find_ngram_draft(max_d);
             if (!draft.empty()) {
                 int saved_pos = pos_;
@@ -1044,7 +1087,7 @@ GenerateStats PuliEngine::generate(
                     for (int j = 0; j < B && step < params.max_tokens; ++j) {
                         int pt = preds[j];
                         if (pt == 200001 || pt == 200008) { stopped = true; break; }
-                        history.push_back(pt);
+                        push_hist(pt);
                         st.generated_tokens++;
                         step++;
                         tok = pt;
@@ -1111,7 +1154,7 @@ GenerateStats PuliEngine::generate(
                             if (next_u() < p_d) {
                                 // Accept draft token!
                                 if (d_tok == 200001 || d_tok == 200008) { stopped = true; break; }
-                                history.push_back(d_tok);
+                                push_hist(d_tok);
                                 st.generated_tokens++;
                                 step++;
                                 tok = d_tok;
@@ -1134,7 +1177,7 @@ GenerateStats PuliEngine::generate(
                                     }
                                 }
                                 if (bonus == 200001 || bonus == 200008) { stopped = true; break; }
-                                history.push_back(bonus);
+                                push_hist(bonus);
                                 st.generated_tokens++;
                                 step++;
                                 tok = bonus;
@@ -1152,13 +1195,21 @@ GenerateStats PuliEngine::generate(
                                 if (r <= acc) { bonus = ij[k]; break; }
                             }
                             if (bonus == 200001 || bonus == 200008) { stopped = true; break; }
-                            history.push_back(bonus);
+                            push_hist(bonus);
                             st.generated_tokens++;
                             step++;
                             tok = bonus;
                             if (!on_token(bonus)) { stopped = true; break; }
                         }
                     }
+                }
+                // Update adaptive draft_len controller
+                if (accepted >= (int)draft.size() - 1 && (int)draft.size() >= 4) {
+                    cur_max_d = std::min(15, cur_max_d + 3);
+                } else if (accepted == 0) {
+                    cur_max_d = std::max(4, cur_max_d - 2);
+                } else if (accepted >= 2) {
+                    cur_max_d = std::min(15, cur_max_d + 1);
                 }
                 if (!h2o_kv_) {
                     cached_ids_.resize(saved_pos);
@@ -1179,7 +1230,7 @@ GenerateStats PuliEngine::generate(
         }
         if (!h2o_kv_ && !use_dflash) cached_ids_.push_back(in_tok);
         if (tok == 200001 || tok == 200008) break;
-        history.push_back(tok);
+        push_hist(tok);
         st.generated_tokens++;
         step++;
         if (!on_token(tok)) break;
