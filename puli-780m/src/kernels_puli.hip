@@ -503,6 +503,7 @@ void puli_res_add_and_next_rmsnorm_f32(
     k_res_add_and_next_rmsnorm<<<1, 256, 0, stream>>>(d_x, d_branch, d_w_post, d_w_next, d_norm_out, dim, post_eps, next_eps);
 }
 
+// Pass 17: Single-pass register-cached res_add + next RMSNorm (reads branch & x ONCE instead of twice!)
 __global__ void k_res_add_and_next_rmsnorm_batch(
     float* __restrict__ x,
     const float* __restrict__ branch,
@@ -521,36 +522,54 @@ __global__ void k_res_add_and_next_rmsnorm_batch(
     const float4* br4  = reinterpret_cast<const float4*>(branch + (size_t)b * dim);
     float4*       out4 = reinterpret_cast<float4*>(norm_out + (size_t)b * dim);
 
+    // dim=6656 -> dim4=1664 -> max 7 float4 per thread (28 VGPRs, 0 spill!)
+    float4 b_reg[7];
+    float4 x_reg[7];
+
     float ss_br = 0.0f;
-    for (int i = tid; i < dim4; i += blockDim.x) {
-        float4 v = br4[i];
-        ss_br = __builtin_fmaf(v.x, v.x, __builtin_fmaf(v.y, v.y, __builtin_fmaf(v.z, v.z, __builtin_fmaf(v.w, v.w, ss_br))));
+    #pragma unroll
+    for (int k = 0; k < 7; ++k) {
+        int i = tid + k * 256;
+        if (i < dim4) {
+            float4 v = br4[i];
+            b_reg[k] = v;
+            ss_br = __builtin_fmaf(v.x, v.x, __builtin_fmaf(v.y, v.y, __builtin_fmaf(v.z, v.z, __builtin_fmaf(v.w, v.w, ss_br))));
+        }
     }
     float inv_post = rsqrtf(block_reduce_sum(ss_br, s_red) / (float)dim + post_eps);
 
     float ss_x = 0.0f;
-    for (int i = tid; i < dim4; i += blockDim.x) {
-        float4 xv = x4[i];
-        float4 bv = br4[i];
-        int base = i << 2;
-        xv.x = __builtin_fmaf(bv.x * inv_post, 1.0f + float(w_post[base + 0]), xv.x);
-        xv.y = __builtin_fmaf(bv.y * inv_post, 1.0f + float(w_post[base + 1]), xv.y);
-        xv.z = __builtin_fmaf(bv.z * inv_post, 1.0f + float(w_post[base + 2]), xv.z);
-        xv.w = __builtin_fmaf(bv.w * inv_post, 1.0f + float(w_post[base + 3]), xv.w);
-        x4[i] = xv;
-        ss_x = __builtin_fmaf(xv.x, xv.x, __builtin_fmaf(xv.y, xv.y, __builtin_fmaf(xv.z, xv.z, __builtin_fmaf(xv.w, xv.w, ss_x))));
+    #pragma unroll
+    for (int k = 0; k < 7; ++k) {
+        int i = tid + k * 256;
+        if (i < dim4) {
+            float4 xv = x4[i];
+            float4 bv = b_reg[k];
+            int base = i << 2;
+            xv.x = __builtin_fmaf(bv.x * inv_post, 1.0f + float(w_post[base + 0]), xv.x);
+            xv.y = __builtin_fmaf(bv.y * inv_post, 1.0f + float(w_post[base + 1]), xv.y);
+            xv.z = __builtin_fmaf(bv.z * inv_post, 1.0f + float(w_post[base + 2]), xv.z);
+            xv.w = __builtin_fmaf(bv.w * inv_post, 1.0f + float(w_post[base + 3]), xv.w);
+            x_reg[k] = xv;
+            x4[i] = xv;
+            ss_x = __builtin_fmaf(xv.x, xv.x, __builtin_fmaf(xv.y, xv.y, __builtin_fmaf(xv.z, xv.z, __builtin_fmaf(xv.w, xv.w, ss_x))));
+        }
     }
     float inv_next = rsqrtf(block_reduce_sum(ss_x, s_red) / (float)dim + next_eps);
 
-    for (int i = tid; i < dim4; i += blockDim.x) {
-        float4 xv = x4[i];
-        int base = i << 2;
-        out4[i] = make_float4(
-            xv.x * inv_next * (1.0f + float(w_next[base + 0])),
-            xv.y * inv_next * (1.0f + float(w_next[base + 1])),
-            xv.z * inv_next * (1.0f + float(w_next[base + 2])),
-            xv.w * inv_next * (1.0f + float(w_next[base + 3]))
-        );
+    #pragma unroll
+    for (int k = 0; k < 7; ++k) {
+        int i = tid + k * 256;
+        if (i < dim4) {
+            float4 xv = x_reg[k];
+            int base = i << 2;
+            out4[i] = make_float4(
+                xv.x * inv_next * (1.0f + float(w_next[base + 0])),
+                xv.y * inv_next * (1.0f + float(w_next[base + 1])),
+                xv.z * inv_next * (1.0f + float(w_next[base + 2])),
+                xv.w * inv_next * (1.0f + float(w_next[base + 3]))
+            );
+        }
     }
 }
 
@@ -2237,6 +2256,63 @@ void puli_mul_fwht512_q8_128_batch(
 ) {
     dim3 grid(dim / 512, B);
     k_mul_fwht512_q8_128_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_q8_out, dim, B);
+}
+
+// Pass 17: Fused 2-projection FWHT-512 -> Q8Blk128 (reads d_norm_ ONCE for q+attn_gate and mlp_gate+mlp_up!)
+__global__ void k_mul_fwht512_q8_128_batch_x2(
+    const float* __restrict__ x,
+    const __half* __restrict__ d0,
+    const __half* __restrict__ d1,
+    Q8Blk128* __restrict__ out0,
+    Q8Blk128* __restrict__ out1,
+    int dim, int B
+) {
+    __shared__ float s[512];
+    const int ch   = blockIdx.x;
+    const int b    = blockIdx.y;
+    const int base = ch * 512;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    const float2 xv = reinterpret_cast<const float2*>(x + (size_t)b * dim + base)[tid];
+
+    auto do_proj = [&](const __half* d, Q8Blk128* out_q8) {
+        const float2 dv = __half22float2(reinterpret_cast<const __half2*>(d + base)[tid]);
+        fwht512_fast(xv.x * dv.x, xv.y * dv.y, s, tid);
+        if (wid < 4) {
+            const float* p = s + wid * 128 + lane * 4;
+            float f0 = p[0], f1 = p[1], f2 = p[2], f3 = p[3];
+            float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+            float scale = amax / 127.0f;
+            float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q0 = max(-127, min(127, __float2int_rn(f0 * inv_s)));
+            int q1 = max(-127, min(127, __float2int_rn(f1 * inv_s)));
+            int q2 = max(-127, min(127, __float2int_rn(f2 * inv_s)));
+            int q3 = max(-127, min(127, __float2int_rn(f3 * inv_s)));
+            uint32_t packed = ((uint32_t)(uint8_t)(int8_t)q0)       |
+                              ((uint32_t)(uint8_t)(int8_t)q1 << 8)  |
+                              ((uint32_t)(uint8_t)(int8_t)q2 << 16) |
+                              ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+            Q8Blk128* dst = &out_q8[(size_t)(ch * 4 + wid) * B + b];
+            dst->q[lane] = (int32_t)packed;
+            if (lane == 0) dst->d = scale;
+        }
+        __syncthreads();
+    };
+
+    do_proj(d0, out0);
+    do_proj(d1, out1);
+}
+
+void puli_mul_fwht512_q8_128_batch_x2(
+    const float* d_x, const __half* d_d0, const __half* d_d1,
+    Q8Blk128* d_q8_out0, Q8Blk128* d_q8_out1, int dim, int B, hipStream_t stream
+) {
+    dim3 grid(dim / 512, B);
+    k_mul_fwht512_q8_128_batch_x2<<<grid, 256, 0, stream>>>(d_x, d_d0, d_d1, d_q8_out0, d_q8_out1, dim, B);
 }
 
 __global__ void k_mul_fwht512_f32_batch(

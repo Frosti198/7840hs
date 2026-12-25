@@ -442,7 +442,18 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
         const auto& L = layers_[i];
         bool sliding = PuliConfig::is_sliding(i);
 
-        run_ternary_batch(d_norm_, L.q_proj, d_q_, false);
+        // Pass 17: Fused 2-projection FWHT+Q8 for (q_proj, attn_gate) -> reads d_norm_ ONCE!
+        if (use_wmma128) {
+            const size_t q8_128_stride = (size_t)(PuliConfig::HIDDEN >> 7) * B;
+            Q8Blk128* d_q8_q  = d_q8_128;
+            Q8Blk128* d_q8_ag = d_q8_128 + q8_128_stride;
+            puli_mul_fwht512_q8_128_batch_x2(d_norm_, L.q_proj.d, L.attn_gate.d, d_q8_q, d_q8_ag, PuliConfig::HIDDEN, B, stream_);
+            puli_gemm_ternary_wmma128_batch(L.q_proj.blk, L.q_proj.s, L.q_proj.r, d_q8_q, d_q_, L.q_proj.M, L.q_proj.K, B, stream_);
+            puli_gemm_ternary_wmma128_batch(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_ag, d_agate_, L.attn_gate.M, L.attn_gate.K, B, stream_);
+        } else {
+            run_ternary_batch(d_norm_, L.q_proj, d_q_, false);
+            run_ternary_batch(d_norm_, L.attn_gate, d_agate_, false);
+        }
 
         puli_mul_fwht512_q8_batch(d_norm_, L.k_proj.d, d_q8_, PuliConfig::HIDDEN, B, stream_);
         puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(L.k_proj.q), L.k_proj.s, d_q8_, d_k_, L.k_proj.M, L.k_proj.K, B, stream_);
@@ -453,8 +464,6 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
         } else {
             puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(L.v_proj.q), L.v_proj.s, d_q8_, d_v_, L.v_proj.M, L.v_proj.K, B, stream_);
         }
-
-        run_ternary_batch(d_norm_, L.attn_gate, d_agate_, false);
 
         int swin = sliding ? (h2o_kv_ ? cache_cap_[i] : PuliConfig::SLIDING_WIN) : 0;
         if (int8_kv_) {
@@ -483,8 +492,17 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
 
         puli_res_add_and_next_rmsnorm_batch_f32(d_x_, d_branch_, L.post_attn_norm, L.pre_ffn_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, PuliConfig::RMS_EPS, stream_);
 
-        run_ternary_batch(d_norm_, L.mlp_gate, d_mgate_, false);
-        run_ternary_batch(d_norm_, L.mlp_up,   d_mgate_, true);
+        if (use_wmma128) {
+            const size_t q8_128_stride = (size_t)(PuliConfig::HIDDEN >> 7) * B;
+            Q8Blk128* d_q8_g = d_q8_128;
+            Q8Blk128* d_q8_u = d_q8_128 + q8_128_stride;
+            puli_mul_fwht512_q8_128_batch_x2(d_norm_, L.mlp_gate.d, L.mlp_up.d, d_q8_g, d_q8_u, PuliConfig::HIDDEN, B, stream_);
+            puli_gemm_ternary_wmma128_batch(L.mlp_gate.blk, L.mlp_gate.s, L.mlp_gate.r, d_q8_g, d_mgate_, L.mlp_gate.M, L.mlp_gate.K, B, stream_);
+            puli_gemm_ternary_wmma128_batch_silu_mul(L.mlp_up.blk, L.mlp_up.s, L.mlp_up.r, d_q8_u, d_mgate_, L.mlp_up.M, L.mlp_up.K, B, stream_);
+        } else {
+            run_ternary_batch(d_norm_, L.mlp_gate, d_mgate_, false);
+            run_ternary_batch(d_norm_, L.mlp_up,   d_mgate_, true);
+        }
         run_ternary_batch(d_mgate_, L.mlp_down, d_branch_, false);
 
         if (i + 1 < PuliConfig::NUM_LAYERS) {
@@ -666,17 +684,19 @@ void PuliEngine::profile_breakdown() {
     });
     double t_norm = 0, t_fwht = 0, t_tern = 0, t_quad = 0, t_qk = 0, t_attn = 0, t_silu = 0;
     int pos_base = 256;
+    const size_t q8_128_stride = (size_t)(PuliConfig::HIDDEN >> 7) * B;
+    Q8Blk128* d_q8_128 = reinterpret_cast<Q8Blk128*>(d_q8_);
+    t_norm += time_ms([&]() {
+        puli_centered_rmsnorm_batch_f32(d_x_, layers_[0].input_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::RMS_EPS, stream_);
+    });
     for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
         const auto& L = layers_[i];
         bool sliding = PuliConfig::is_sliding(i);
         int swin = sliding ? (h2o_kv_ ? cache_cap_[i] : PuliConfig::SLIDING_WIN) : 0;
 
-        t_norm += time_ms([&]() {
-            puli_centered_rmsnorm_batch_f32(d_x_, L.input_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::RMS_EPS, stream_);
-        });
-        Q8Blk128* d_q8_128 = reinterpret_cast<Q8Blk128*>(d_q8_);
-        t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_norm_, L.q_proj.d, d_q8_128, PuliConfig::HIDDEN, B, stream_); });
+        t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch_x2(d_norm_, L.q_proj.d, L.attn_gate.d, d_q8_128, d_q8_128 + q8_128_stride, PuliConfig::HIDDEN, B, stream_); });
         t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.q_proj.blk, L.q_proj.s, L.q_proj.r, d_q8_128, d_q_, L.q_proj.M, L.q_proj.K, B, stream_); });
+        t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_128 + q8_128_stride, d_agate_, L.attn_gate.M, L.attn_gate.K, B, stream_); });
         t_fwht += time_ms([&]() { puli_mul_fwht512_q8_batch(d_norm_, L.k_proj.d, d_q8_, PuliConfig::HIDDEN, B, stream_); });
         t_quad += time_ms([&]() { puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(L.k_proj.q), L.k_proj.s, d_q8_, d_k_, L.k_proj.M, L.k_proj.K, B, stream_); });
         t_fwht += time_ms([&]() { puli_mul_fwht512_q8_batch(d_norm_, L.v_proj.d, d_q8_, PuliConfig::HIDDEN, B, stream_); });
@@ -685,8 +705,6 @@ void PuliEngine::profile_breakdown() {
         } else {
             t_quad += time_ms([&]() { puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(L.v_proj.q), L.v_proj.s, d_q8_, d_v_, L.v_proj.M, L.v_proj.K, B, stream_); });
         }
-        t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_norm_, L.attn_gate.d, d_q8_128, PuliConfig::HIDDEN, B, stream_); });
-        t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.attn_gate.blk, L.attn_gate.s, L.attn_gate.r, d_q8_128, d_agate_, L.attn_gate.M, L.attn_gate.K, B, stream_); });
         t_qk += time_ms([&]() {
             if (int8_kv_) puli_qk_norm_rope_kv_write_batch_i8(d_q_, d_k_, d_v_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i], pos_base, B, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
             else          puli_qk_norm_rope_kv_write_batch(d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], d_h2o_scores_[i], pos_base, B, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream_);
@@ -698,17 +716,18 @@ void PuliEngine::profile_breakdown() {
         t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_attn_, L.o_proj.d, d_q8_128, PuliConfig::Q_DIM, B, stream_); });
         t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.o_proj.blk, L.o_proj.s, L.o_proj.r, d_q8_128, d_branch_, L.o_proj.M, L.o_proj.K, B, stream_); });
         t_norm += time_ms([&]() {
-            puli_centered_rmsnorm_res_add_batch_f32(d_x_, d_branch_, L.post_attn_norm, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, stream_);
-            puli_centered_rmsnorm_batch_f32(d_x_, L.pre_ffn_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::RMS_EPS, stream_);
+            puli_res_add_and_next_rmsnorm_batch_f32(d_x_, d_branch_, L.post_attn_norm, L.pre_ffn_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, PuliConfig::RMS_EPS, stream_);
         });
-        t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_norm_, L.mlp_gate.d, d_q8_128, PuliConfig::HIDDEN, B, stream_); });
+        t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch_x2(d_norm_, L.mlp_gate.d, L.mlp_up.d, d_q8_128, d_q8_128 + q8_128_stride, PuliConfig::HIDDEN, B, stream_); });
         t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.mlp_gate.blk, L.mlp_gate.s, L.mlp_gate.r, d_q8_128, d_mgate_, L.mlp_gate.M, L.mlp_gate.K, B, stream_); });
-        t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_norm_, L.mlp_up.d, d_q8_128, PuliConfig::HIDDEN, B, stream_); });
-        t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch_silu_mul(L.mlp_up.blk, L.mlp_up.s, L.mlp_up.r, d_q8_128, d_mgate_, L.mlp_up.M, L.mlp_up.K, B, stream_); });
+        t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch_silu_mul(L.mlp_up.blk, L.mlp_up.s, L.mlp_up.r, d_q8_128 + q8_128_stride, d_mgate_, L.mlp_up.M, L.mlp_up.K, B, stream_); });
         t_fwht += time_ms([&]() { puli_mul_fwht512_q8_128_batch(d_mgate_, L.mlp_down.d, d_q8_128, PuliConfig::INTER, B, stream_); });
         t_tern += time_ms([&]() { puli_gemm_ternary_wmma128_batch(L.mlp_down.blk, L.mlp_down.s, L.mlp_down.r, d_q8_128, d_branch_, L.mlp_down.M, L.mlp_down.K, B, stream_); });
         t_norm += time_ms([&]() {
-            puli_centered_rmsnorm_res_add_batch_f32(d_x_, d_branch_, L.post_ffn_norm, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, stream_);
+            if (i + 1 < PuliConfig::NUM_LAYERS)
+                puli_res_add_and_next_rmsnorm_batch_f32(d_x_, d_branch_, L.post_ffn_norm, layers_[i + 1].input_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, PuliConfig::RMS_EPS, stream_);
+            else
+                puli_centered_rmsnorm_res_add_batch_f32(d_x_, d_branch_, L.post_ffn_norm, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, stream_);
         });
     }
     double tot = t_emb + t_norm + t_fwht + t_tern + t_quad + t_qk + t_attn + t_silu;

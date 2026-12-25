@@ -339,6 +339,11 @@ void puli_mul_fwht512_q8_128_batch(
     const float* d_x, const __half* d_d, Q8Blk128* d_q8_out, int dim, int B, hipStream_t stream
 );
 
+void puli_mul_fwht512_q8_128_batch_x2(
+    const float* d_x, const __half* d_d0, const __half* d_d1,
+    Q8Blk128* d_q8_out0, Q8Blk128* d_q8_out1, int dim, int B, hipStream_t stream
+);
+
 void puli_gemm_ternary_wmma128_batch(
     const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
     const Q8Blk128* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
