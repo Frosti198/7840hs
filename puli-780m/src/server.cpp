@@ -33,6 +33,13 @@ std::string json_escape(const std::string& s) {
     return o;
 }
 
+std::string trim_ws(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) b--;
+    return s.substr(a, b - a);
+}
+
 std::string replace_all(std::string s, const std::string& from, const std::string& to) {
     if (from.empty()) return s;
     size_t pos = 0;
@@ -554,7 +561,7 @@ std::string format_puli15_prompt(const ChatReq& req) {
            << "Here are the functions available in JSONSchema format:\n"
            << "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
         for (const auto& t : req.tools) {
-            std::string p = t.parameters_json;
+            std::string p = trim_ws(t.parameters_json);
             if (p.empty() || p == "{}") {
                 p = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
             } else if (p.find("\"additionalProperties\"") == std::string::npos && p.back() == '}') {
@@ -797,13 +804,6 @@ bool contains_ci(const std::string& hay, size_t len, const char* needle) {
     return false;
 }
 
-std::string trim_ws(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) b--;
-    return s.substr(a, b - a);
-}
-
 } // namespace
 
 int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string& host, int port) {
@@ -901,6 +901,8 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
         bool aborted = false;
         GenerateStats st;
         int tool_call_count = 0;
+        std::string channels_log;
+        std::string tool_debug_tail;
 
         const std::string tok_msg = "<|message|>";
         const std::string tok_eom = "<|eom|>";
@@ -968,11 +970,25 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                         } else {
                             cur_recip = "user";
                         }
+                        if (!channels_log.empty()) channels_log.push_back(',');
+                        channels_log += cur_recip;
                         if (cur_recip == "self") state = 1;
                         else if (cur_recip == "user" || cur_recip == "commentary") state = 2;
                         else state = 3;
                     } else if (state == 1 || state == 2) {
                         const char* field = (state == 1) ? "reasoning_content" : "content";
+                        // Fallback: if model emits <atem:function_calls> inside content/commentary, switch to TOOL state!
+                        if (state == 2) {
+                            size_t pat = buf_str.find("<atem:function_calls>");
+                            if (pat != std::string::npos) {
+                                std::string before = buf_str.substr(0, pat);
+                                buf_str.erase(0, pat);
+                                if (!emit_text_delta(field, before)) return false;
+                                cur_recip.clear();
+                                state = 3;
+                                continue;
+                            }
+                        }
                         size_t mlen = 0;
                         size_t pe = find_end_marker(buf_str, mlen);
                         if (pe != std::string::npos) {
@@ -988,7 +1004,7 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                             if (!emit_text_delta(field, seg)) return false;
                             break;
                         }
-                        constexpr size_t KEEP = 12;
+                        constexpr size_t KEEP = 24;
                         if (buf_str.size() > KEEP) {
                             size_t safe = buf_str.size() - KEEP;
                             while (safe > 0 && ((unsigned char)buf_str[safe] & 0xC0) == 0x80) safe--;
@@ -1009,16 +1025,20 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                             if (parse_atem_tool_call(seg, cur_recip, req.tools, tool_call_count, ptc)) {
                                 if (!emit_tool_call(ptc, tool_call_count)) return false;
                                 tool_call_count++;
+                            } else {
+                                tool_debug_tail = seg.substr(0, 160);
                             }
                             state = 0;
                             continue;
                         }
                         if (final_flush) {
                             ParsedToolCall ptc;
-                            if (buf_str.find("</atem:invoke>") != std::string::npos &&
+                            if (buf_str.find("<atem:invoke") != std::string::npos &&
                                 parse_atem_tool_call(buf_str, cur_recip, req.tools, tool_call_count, ptc)) {
                                 if (!emit_tool_call(ptc, tool_call_count)) return false;
                                 tool_call_count++;
+                            } else if (!buf_str.empty()) {
+                                tool_debug_tail = buf_str.substr(0, 160);
                             }
                             buf_str.clear();
                             break;
@@ -1116,9 +1136,12 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
         double ptps = (st.prefill_ms > 0) ? (new_toks * 1000.0 / st.prefill_ms) : 0.0;
         double dtps = (st.decode_ms > 0)  ? (st.generated_tokens * 1000.0 / st.decode_ms) : 0.0;
         std::fprintf(stderr,
-            "puli-780m: req msgs=%zu tools=%zu prompt=%d (cached=%d, new=%d in %.0f ms, %.1f tok/s) gen=%d (%.0f ms, %.1f tok/s) tc=%d aborted=%d\n",
+            "puli-780m: req msgs=%zu tools=%zu prompt=%d (cached=%d, new=%d in %.0f ms, %.1f tok/s) gen=%d (%.0f ms, %.1f tok/s) tc=%d ch=[%s] aborted=%d\n",
             req.messages.size(), req.tools.size(), st.prompt_tokens, st.cached_tokens, new_toks, st.prefill_ms, ptps,
-            st.generated_tokens, st.decode_ms, dtps, tool_call_count, aborted ? 1 : 0);
+            st.generated_tokens, st.decode_ms, dtps, tool_call_count, channels_log.c_str(), aborted ? 1 : 0);
+        if (!tool_debug_tail.empty()) {
+            std::fprintf(stderr, "puli-780m: tool_parse_miss: %s\n", tool_debug_tail.c_str());
+        }
         std::fflush(stderr);
         ::close(cli);
     }
