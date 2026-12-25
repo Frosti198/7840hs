@@ -372,7 +372,7 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
 
     puli_embed_tokens_batch_f32(d_emb_q_, d_emb_s_, d_emb_d_, d_token_, B, d_x_, PuliConfig::RMS_EPS, stream_);
 
-    const bool use_wmma128 = (B >= 7);
+    const bool use_wmma128 = (B >= 2);
     Q8Blk128* d_q8_128 = reinterpret_cast<Q8Blk128*>(d_q8_);
     auto run_ternary_batch = [&](const float* in_x, const TernaryMat& mat, float* out_y, bool fused_silu) {
         if (use_wmma128) {
@@ -725,6 +725,72 @@ int PuliEngine::sample_from_logits(const GenerateParams& params, uint64_t& rng) 
     return idx[0];
 }
 
+void PuliEngine::save_prefix_slot() {
+    if (h2o_kv_ || cached_ids_.size() < 128) return;
+    const int L = (int)cached_ids_.size();
+
+    // Compute total half elements needed across all 52 layers
+    size_t total_halves = 0;
+    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+        size_t n_slots = (size_t)std::min(L, cache_cap_[i]);
+        total_halves += n_slots * PuliConfig::KV_DIM * 2; // K + V
+    }
+    // Cap per-slot host RAM at 512 MiB
+    if (total_halves * sizeof(__half) > (512ULL << 20)) return;
+
+    // Reuse slot with identical token prefix or evict LRU
+    int target = -1;
+    for (int s = 0; s < (int)prefix_slots_.size(); ++s) {
+        if (prefix_slots_[s].tokens == cached_ids_) {
+            prefix_slots_[s].last_used = ++prefix_lru_tick_;
+            return; // already saved identically
+        }
+    }
+    if ((int)prefix_slots_.size() < MAX_PREFIX_SLOTS) {
+        prefix_slots_.emplace_back();
+        target = (int)prefix_slots_.size() - 1;
+    } else {
+        target = 0;
+        for (int s = 1; s < (int)prefix_slots_.size(); ++s) {
+            if (prefix_slots_[s].last_used < prefix_slots_[target].last_used) target = s;
+        }
+    }
+
+    auto& slot = prefix_slots_[target];
+    slot.tokens = cached_ids_;
+    slot.kv_host.resize(total_halves);
+    slot.last_used = ++prefix_lru_tick_;
+
+    __half* dst = slot.kv_host.data();
+    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+        size_t elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
+        HIP_CHECK(hipMemcpyAsync(dst, d_k_cache_[i], elems * sizeof(__half), hipMemcpyDeviceToHost, stream_));
+        dst += elems;
+        HIP_CHECK(hipMemcpyAsync(dst, d_v_cache_[i], elems * sizeof(__half), hipMemcpyDeviceToHost, stream_));
+        dst += elems;
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+}
+
+bool PuliEngine::restore_prefix_slot(int slot_idx, size_t keep_len) {
+    if (slot_idx < 0 || slot_idx >= (int)prefix_slots_.size()) return false;
+    auto& slot = prefix_slots_[slot_idx];
+    const int L = (int)slot.tokens.size();
+    const __half* src = slot.kv_host.data();
+    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+        size_t elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
+        HIP_CHECK(hipMemcpyAsync(d_k_cache_[i], src, elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
+        src += elems;
+        HIP_CHECK(hipMemcpyAsync(d_v_cache_[i], src, elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
+        src += elems;
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    slot.last_used = ++prefix_lru_tick_;
+    pos_ = (int)keep_len;
+    cached_ids_.assign(slot.tokens.begin(), slot.tokens.begin() + keep_len);
+    return true;
+}
+
 GenerateStats PuliEngine::generate(
     const std::vector<int>& prompt_ids,
     const GenerateParams& params,
@@ -734,21 +800,52 @@ GenerateStats PuliEngine::generate(
     if (prompt_ids.empty()) return st;
     st.prompt_tokens = (int)prompt_ids.size();
 
-    // 1. Batched Prefill with automatic KV Prefix Caching (FP16 mode, non-drafter)!
+    // 1. Batched Prefill with Multi-Slot Host-RAM LRU KV Prefix Caching (FP16 mode, non-drafter)!
     const bool use_dflash = (drafter_ && drafter_->is_loaded() && params.speculative && params.temperature <= 0.0f);
+    auto match_prefix = [&](const std::vector<int>& cached) -> size_t {
+        if (cached.empty() || prompt_ids.size() <= 1) return 0;
+        size_t max_k = std::min(cached.size(), prompt_ids.size() - 1);
+        size_t k = 0;
+        while (k < max_k && cached[k] == prompt_ids[k]) k++;
+        // Sliding-window ring buffer cannot safely rewind past SLIDING_WIN once overwritten
+        if (cached.size() > (size_t)PuliConfig::SLIDING_WIN && k < cached.size()) return 0;
+        return k;
+    };
+
     size_t keep = 0;
-    if (!h2o_kv_ && !use_dflash && !cached_ids_.empty() && prompt_ids.size() > 1) {
-        size_t max_k = std::min(cached_ids_.size(), prompt_ids.size() - 1);
-        while (keep < max_k && cached_ids_[keep] == prompt_ids[keep]) keep++;
-    }
-    if (keep > 0) {
-        pos_ = (int)keep;
-        cached_ids_.resize(keep);
-        st.cached_tokens = (int)keep;
+    if (!h2o_kv_ && !use_dflash) {
+        size_t keep_gpu = match_prefix(cached_ids_);
+        int best_slot = -1;
+        size_t best_slot_keep = 0;
+        for (int s = 0; s < (int)prefix_slots_.size(); ++s) {
+            size_t ks = match_prefix(prefix_slots_[s].tokens);
+            if (ks > best_slot_keep) { best_slot_keep = ks; best_slot = s; }
+        }
+
+        if (best_slot >= 0 && best_slot_keep > keep_gpu + 64) {
+            // Session switch! Protect best_slot as MRU before snapshotting active GPU KV
+            prefix_slots_[best_slot].last_used = ++prefix_lru_tick_;
+            save_prefix_slot();
+            if (restore_prefix_slot(best_slot, best_slot_keep)) {
+                keep = best_slot_keep;
+            }
+        } else if (keep_gpu > 0) {
+            // If switching sessions that only share a short common header, snapshot active GPU KV first!
+            if (cached_ids_.size() >= 128 && cached_ids_.size() > keep_gpu + 64) {
+                save_prefix_slot();
+            }
+            pos_ = (int)keep_gpu;
+            cached_ids_.resize(keep_gpu);
+            keep = keep_gpu;
+        } else {
+            // New session: preserve previous session's KV in Host-RAM LRU before resetting
+            save_prefix_slot();
+            reset_kv();
+        }
     } else {
         reset_kv();
-        st.cached_tokens = 0;
     }
+    st.cached_tokens = (int)keep;
 
     auto tp0 = std::chrono::steady_clock::now();
     int tok = -1;

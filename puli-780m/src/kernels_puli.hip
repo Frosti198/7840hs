@@ -2613,6 +2613,199 @@ void puli_qk_norm_rope_kv_write_batch(
     );
 }
 
+// =============================================================================
+// Pass 12: FlashAttention-2 Q-Tiled RDNA 3 FP16 WMMA Prefill
+// - Grid: dim3(2, (B + 7) / 8), 256 threads = 8 warps (1 warp = 1 query token x 16 Q-heads!)
+// - 8 warps share 1 load of s_k[16][128] & s_v[16][136] -> 16x fewer KV DRAM reads!
+// - Q @ K^T and P @ V run on hardware RDNA 3 FP16 WMMA (v_wmma_f32_16x16x16_f16_w32)
+// =============================================================================
+typedef _Float16 wmma_v16h __attribute__((ext_vector_type(16)));
+typedef float    wmma_v8f  __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ float halfwarp_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ float halfwarp_reduce_sum(float v) {
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+__global__ __launch_bounds__(256, 2) void k_gqa_attn_causal_batch_wmma_gated(
+    const float*  __restrict__ q,
+    const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache,
+    const float*  __restrict__ gate,
+    float*        __restrict__ out,
+    int pos_base, int B, int cache_cap, int sliding_win
+) {
+    constexpr int TILE_T = 16;
+    __shared__ __half s_k[TILE_T][128];
+    __shared__ __half s_v[TILE_T][136]; // +8 pad -> 0 LDS bank conflicts on column read
+    __shared__ __half s_p[8][16][16];   // 4 KiB: per-warp P[16 Q-heads x 16 KV-tokens]
+
+    const int tid    = threadIdx.x;     // 0..255 (8 warps)
+    const int wid    = tid >> 5;        // 0..7 (query token offset within block)
+    const int lane   = tid & 31;        // 0..31
+    const int lane16 = lane & 15;       // 0..15
+    const int hi     = lane >> 4;       // 0..1
+    const int kvh    = blockIdx.x;      // 0..1
+    const int b_base = blockIdx.y * 8;
+    const int b      = b_base + wid;
+    const bool active = (b < B);
+
+    const int pos = pos_base + b;
+    int start_t = 0;
+    if (sliding_win > 0 && pos >= sliding_win) {
+        start_t = pos - sliding_win + 1;
+    }
+
+    // Block-wide KV range covering all active tokens [b_base .. min(b_base+7, B-1)]
+    const int b_last    = min(b_base + 7, B - 1);
+    const int blk_end   = pos_base + b_last;
+    int blk_start       = 0;
+    if (sliding_win > 0 && pos_base + b_base >= sliding_win) {
+        blk_start = pos_base + b_base - sliding_win + 1;
+    }
+
+    constexpr float ATTN_SCALE_LOG2E = 0.08838834764831845f * 1.4426950408889634f;
+
+    // Load Q[16 Q-heads x 128] for this warp's token b into FP16 WMMA registers
+    wmma_v16h q_reg[8];
+    if (active) {
+        const float* q_ptr = q + (size_t)b * 4096 + (kvh * 16 + lane16) * 128;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const float4* q4 = reinterpret_cast<const float4*>(q_ptr + ks * 16);
+            float4 v0 = q4[0], v1 = q4[1], v2 = q4[2], v3 = q4[3];
+            q_reg[ks][0]  = (_Float16)(v0.x * ATTN_SCALE_LOG2E);
+            q_reg[ks][1]  = (_Float16)(v0.y * ATTN_SCALE_LOG2E);
+            q_reg[ks][2]  = (_Float16)(v0.z * ATTN_SCALE_LOG2E);
+            q_reg[ks][3]  = (_Float16)(v0.w * ATTN_SCALE_LOG2E);
+            q_reg[ks][4]  = (_Float16)(v1.x * ATTN_SCALE_LOG2E);
+            q_reg[ks][5]  = (_Float16)(v1.y * ATTN_SCALE_LOG2E);
+            q_reg[ks][6]  = (_Float16)(v1.z * ATTN_SCALE_LOG2E);
+            q_reg[ks][7]  = (_Float16)(v1.w * ATTN_SCALE_LOG2E);
+            q_reg[ks][8]  = (_Float16)(v2.x * ATTN_SCALE_LOG2E);
+            q_reg[ks][9]  = (_Float16)(v2.y * ATTN_SCALE_LOG2E);
+            q_reg[ks][10] = (_Float16)(v2.z * ATTN_SCALE_LOG2E);
+            q_reg[ks][11] = (_Float16)(v2.w * ATTN_SCALE_LOG2E);
+            q_reg[ks][12] = (_Float16)(v3.x * ATTN_SCALE_LOG2E);
+            q_reg[ks][13] = (_Float16)(v3.y * ATTN_SCALE_LOG2E);
+            q_reg[ks][14] = (_Float16)(v3.z * ATTN_SCALE_LOG2E);
+            q_reg[ks][15] = (_Float16)(v3.w * ATTN_SCALE_LOG2E);
+        }
+    }
+
+    float m_max[8], l_sum[8];
+    wmma_v8f o_acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        m_max[i] = -1e30f;
+        l_sum[i] = 0.0f;
+        o_acc[i] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const int ld_t = tid >> 4; // 0..15 (16 KV tokens loaded in 1 single pass by 256 threads!)
+    const int ld_c = tid & 15; // 0..15 (16 x uint4 = 128 __half)
+
+    for (int t0 = blk_start; t0 <= blk_end; t0 += TILE_T) {
+        int tile_len = blk_end - t0 + 1;
+        if (tile_len > TILE_T) tile_len = TILE_T;
+
+        if (ld_t < tile_len) {
+            int t = t0 + ld_t;
+            int slot = t % cache_cap;
+            size_t off = ((size_t)slot * 2 + kvh) * 128;
+            reinterpret_cast<uint4*>(s_k[ld_t])[ld_c] = reinterpret_cast<const uint4*>(k_cache + off)[ld_c];
+            reinterpret_cast<uint4*>(s_v[ld_t])[ld_c] = reinterpret_cast<const uint4*>(v_cache + off)[ld_c];
+        } else {
+            reinterpret_cast<uint4*>(s_k[ld_t])[ld_c] = make_uint4(0, 0, 0, 0);
+            reinterpret_cast<uint4*>(s_v[ld_t])[ld_c] = make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        if (active && t0 <= pos && (t0 + tile_len - 1) >= start_t) {
+            // 1. S[16 Q-heads x 16 KV-tokens] = Q_b[16x128] @ K_tile[16x128]^T via FP16 WMMA
+            wmma_v8f s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const _Float16* k_ptr = reinterpret_cast<const _Float16*>(&s_k[lane16][ks * 16]);
+                wmma_v16h b_frag;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) b_frag[j] = k_ptr[j];
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q_reg[ks], b_frag, s_acc);
+            }
+
+            // 2. Causal/sliding mask + online softmax across 16 KV tokens (pure half-warp shuffles!)
+            const int t_cur = t0 + lane16;
+            const bool valid_t = (lane16 < tile_len) && (t_cur >= start_t) && (t_cur <= pos);
+
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float sc = valid_t ? s_acc[i] : -1e30f;
+                float tm = halfwarp_reduce_max(sc);
+                float new_m = fmaxf(m_max[i], tm);
+                float alpha = exp2f(m_max[i] - new_m);
+                float p     = valid_t ? exp2f(sc - new_m) : 0.0f;
+                float tl    = halfwarp_reduce_sum(p);
+
+                l_sum[i] = __builtin_fmaf(l_sum[i], alpha, tl);
+                m_max[i] = new_m;
+
+                #pragma unroll
+                for (int ds = 0; ds < 8; ++ds) {
+                    o_acc[ds][i] *= alpha;
+                }
+                s_p[wid][i * 2 + hi][lane16] = __float2half(p);
+            }
+            __builtin_amdgcn_wave_barrier();
+
+            // 3. O[16 Q-heads x 128] += P[16x16] @ V_tile[16x128] via FP16 WMMA
+            wmma_v16h p_frag;
+            const _Float16* p_ptr = reinterpret_cast<const _Float16*>(s_p[wid][lane16]);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) p_frag[j] = p_ptr[j];
+
+            #pragma unroll
+            for (int ds = 0; ds < 8; ++ds) {
+                wmma_v16h v_frag;
+                const int d_col = ds * 16 + lane16;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    v_frag[j] = static_cast<_Float16>(s_v[j][d_col]);
+                }
+                o_acc[ds] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p_frag, v_frag, o_acc[ds]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: normalize by l_sum and multiply by sigmoid(gate)
+    if (active) {
+        const size_t base_b = (size_t)b * 4096;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int qh = kvh * 16 + i * 2 + hi;
+            const float inv_l = (l_sum[i] > 0.0f) ? (1.0f / l_sum[i]) : 0.0f;
+            const size_t row_off = base_b + (size_t)qh * 128;
+            #pragma unroll
+            for (int ds = 0; ds < 8; ++ds) {
+                const int d = ds * 16 + lane16;
+                const float g = gate[row_off + d];
+                out[row_off + d] = (o_acc[ds][i] * inv_l) / (1.0f + expf(-g));
+            }
+        }
+    }
+}
+
 __global__ void k_gqa_attn_causal_batch_gated(
     const float*  __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -2716,6 +2909,14 @@ void puli_gqa_attn_causal_batch_gated(
     float* d_h2o_scores, const float* d_gate, float* d_out,
     int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream
 ) {
+    if (d_h2o_scores == nullptr && B >= 4) {
+        dim3 grid(2, (B + 7) / 8);
+        k_gqa_attn_causal_batch_wmma_gated<<<grid, 256, 0, stream>>>(
+            d_q, d_k_cache, d_v_cache, d_gate, d_out,
+            pos_base, B, cache_cap, sliding_win
+        );
+        return;
+    }
     dim3 grid(4, B);
     k_gqa_attn_causal_batch_gated<<<grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, d_h2o_scores, d_gate, d_out,

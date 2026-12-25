@@ -129,6 +129,18 @@ private:
     void emit_step_kernels(bool compute_logits, hipStream_t stream);
     void build_graphs();
     int sample_from_logits(const GenerateParams& params, uint64_t& rng_state);
+    void save_prefix_slot();
+    bool restore_prefix_slot(int slot_idx, size_t keep_len);
+
+    // Pass 12: Multi-slot Host-RAM LRU KV Prefix Cache (0 extra VRAM, ~2 ms session switch!)
+    struct KvPrefixSlot {
+        std::vector<int> tokens;
+        std::vector<__half> kv_host; // packed K then V per layer for min(len, cache_cap_[i]) slots
+        uint64_t last_used = 0;
+    };
+    static constexpr int MAX_PREFIX_SLOTS = 3;
+    std::vector<KvPrefixSlot> prefix_slots_;
+    uint64_t prefix_lru_tick_ = 0;
 
     int max_ctx_ = 8192;
     int pos_ = 0;
