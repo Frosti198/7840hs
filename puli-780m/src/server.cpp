@@ -96,16 +96,107 @@ bool send_all(int fd, const std::string& s) {
     return true;
 }
 
-void send_json(int fd, int code, const std::string& body) {
+void send_json(int fd, int code, const std::string& body, bool keep_alive = false) {
     std::ostringstream oss;
-    oss << "HTTP/1.1 " << code << (code == 200 ? " OK" : (code == 404 ? " Not Found" : " Bad Request")) << "\r\n"
+    oss << "HTTP/1.1 " << code << (code == 200 ? " OK" : (code == 404 ? " Not Found" : (code == 503 ? " Service Unavailable" : " Bad Request"))) << "\r\n"
         << "Content-Type: application/json\r\n"
         << "Access-Control-Allow-Origin: *\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n"
+        << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
         << body;
     (void)send_all(fd, oss.str());
 }
+
+void send_html(int fd, const std::string& html, bool keep_alive = false) {
+    std::ostringstream oss;
+    oss << "HTTP/1.1 200 OK\r\n"
+        << "Content-Type: text/html; charset=utf-8\r\n"
+        << "Cache-Control: no-cache\r\n"
+        << "Content-Length: " << html.size() << "\r\n"
+        << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n"
+        << html;
+    (void)send_all(fd, oss.str());
+}
+
+static const char* PULI_WEBUI_HTML = R"HTML(<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Loyal Puli 1.5 30B · Radeon 780M</title>
+<style>
+:root{--bg:#0b0e14;--panel:#131823;--card:#1a2130;--border:#273144;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,sans-serif;height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:var(--panel);border-bottom:1px solid var(--border);gap:12px;flex-wrap:wrap}
+.title{font-weight:700;display:flex;align-items:center;gap:8px}.dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.ctrl{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+select,input[type=range],button{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 10px;font:inherit}
+button{cursor:pointer}button:hover{border-color:var(--accent)}button.primary{background:var(--accent);color:#081018;border-color:var(--accent);font-weight:600}
+#chat{flex:1;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:14px;max-width:920px;width:100%;margin:0 auto}
+.msg{padding:12px 16px;border-radius:12px;border:1px solid var(--border);white-space:pre-wrap;word-break:break-word}
+.user{background:#182436;align-self:flex-end;max-width:85%}.asst{background:var(--panel);align-self:stretch}
+details{margin-bottom:8px;background:var(--card);border-radius:8px;padding:6px 10px;font-size:13px;color:var(--muted)}
+summary{cursor:pointer;user-select:none;font-weight:600}.meta{font-size:12px;color:var(--muted);margin-top:6px}
+form{display:flex;gap:10px;padding:14px 18px;background:var(--panel);border-top:1px solid var(--border);max-width:920px;width:100%;margin:0 auto}
+textarea{flex:1;resize:none;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font:inherit;min-height:46px;max-height:180px}
+textarea:focus{outline:none;border-color:var(--accent)}
+</style>
+</head>
+<body>
+<header>
+  <div class="title"><span class="dot"></span>Loyal Puli 1.5 30B <span style="color:var(--muted);font-weight:400;font-size:13px">Radeon 780M · 32K INT8</span></div>
+  <div class="ctrl">
+    <label>Effort <select id="eff"><option value="low" selected>low</option><option value="medium">medium</option><option value="high">high</option></select></label>
+    <label>Temp <input id="tmp" type="range" min="0" max="1.2" step="0.1" value="0.6" oninput="tv.textContent=this.value"><span id="tv">0.6</span></label>
+    <button id="clr" type="button">Clear</button>
+  </div>
+</header>
+<div id="chat"></div>
+<form id="f">
+  <textarea id="in" placeholder="Message Puli 1.5 30B... (Enter to send, Shift+Enter for newline)" rows="1"></textarea>
+  <button id="send" class="primary" type="submit">Send</button>
+  <button id="stop" type="button" style="display:none">Stop</button>
+</form>
+<script>
+const chat=document.getElementById('chat'),f=document.getElementById('f'),inp=document.getElementById('in');
+const sendBtn=document.getElementById('send'),stopBtn=document.getElementById('stop');
+let msgs=[],ctrl=null;
+document.getElementById('clr').onclick=()=>{if(ctrl)ctrl.abort();msgs=[];chat.innerHTML='';};
+stopBtn.onclick=()=>{if(ctrl)ctrl.abort();};
+inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();f.requestSubmit();}});
+f.onsubmit=async e=>{
+  e.preventDefault();const text=inp.value.trim();if(!text||ctrl)return;
+  inp.value='';msgs.push({role:'user',content:text});
+  const u=document.createElement('div');u.className='msg user';u.textContent=text;chat.appendChild(u);
+  const a=document.createElement('div');a.className='msg asst';
+  const det=document.createElement('details');const sum=document.createElement('summary');sum.textContent='Thinking...';
+  const rdiv=document.createElement('div');det.append(sum,rdiv);det.style.display='none';
+  const cdiv=document.createElement('div');const meta=document.createElement('div');meta.className='meta';
+  a.append(det,cdiv,meta);chat.appendChild(a);chat.scrollTop=chat.scrollHeight;
+  ctrl=new AbortController();sendBtn.style.display='none';stopBtn.style.display='';
+  const t0=performance.now();let tFirst=0,toks=0,fullC='',fullR='';
+  try{
+    const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},signal:ctrl.signal,
+      body:JSON.stringify({model:'loyal-puli-30b',stream:true,max_tokens:2048,temperature:parseFloat(document.getElementById('tmp').value),
+        reasoning_effort:document.getElementById('eff').value,messages:msgs})});
+    const rdr=res.body.getReader(),dec=new TextDecoder();let buf='';
+    while(true){
+      const {value,done}=await rdr.read();if(done)break;
+      buf+=dec.decode(value,{stream:true});
+      let idx;while((idx=buf.indexOf('\n\n'))>=0){
+        const line=buf.slice(0,idx).trim();buf=buf.slice(idx+2);
+        if(!line.startsWith('data: '))continue;const p=line.slice(6);if(p==='[DONE]')break;
+        const j=JSON.parse(p);const d=j.choices?.[0]?.delta;
+        if(d?.reasoning_content){if(!tFirst)tFirst=performance.now();det.style.display='';fullR+=d.reasoning_content;rdiv.textContent=fullR;toks++;}
+        if(d?.content){if(!tFirst)tFirst=performance.now();fullC+=d.content;cdiv.textContent=fullC;toks++;}
+        if(j.usage){const dt=(performance.now()-(tFirst||t0))/1000;meta.textContent=`TTFT ${((tFirst?tFirst-t0:0)/1000).toFixed(2)}s · ${j.usage.completion_tokens} tok (${(j.usage.completion_tokens/Math.max(dt,0.01)).toFixed(1)} tok/s) · prompt ${j.usage.prompt_tokens}`;}
+        chat.scrollTop=chat.scrollHeight;
+      }
+    }
+    sum.textContent='Thought process';msgs.push({role:'assistant',content:fullC,reasoning_content:fullR});
+  }catch(err){if(err.name!=='AbortError')cdiv.textContent+='\n[Error: '+err.message+']';}
+  finally{ctrl=null;sendBtn.style.display='';stopBtn.style.display='none';}
+};
+</script></body></html>)HTML";
 
 void append_utf8(std::string& out, uint32_t cp) {
     if (cp < 0x80) {
@@ -264,8 +355,11 @@ struct ChatMsg {
 struct ChatReq {
     std::vector<ChatMsg> messages;
     std::vector<ToolDef> tools;
+    std::vector<std::string> stop;
     int max_tokens = 1024;
     float temperature = 0.6f; // recommended default for Puli to prevent greedy thought loops
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
     bool stream = false;
     std::string strength = "low";
 };
@@ -432,6 +526,31 @@ ChatReq parse_chat_req(const std::string& body) {
             if (mt > 0) req.max_tokens = mt;
         } else if (key == "temperature") {
             req.temperature = (float)jc.parse_number();
+        } else if (key == "presence_penalty") {
+            req.presence_penalty = (float)jc.parse_number();
+        } else if (key == "repetition_penalty") {
+            req.repetition_penalty = (float)jc.parse_number();
+        } else if (key == "stop") {
+            if (jc.peek() == '"') {
+                std::string s = jc.parse_string();
+                if (!s.empty()) req.stop.push_back(std::move(s));
+            } else if (jc.peek() == '[') {
+                jc.eat('[');
+                if (!jc.eat(']')) {
+                    while (jc.p < jc.n) {
+                        if (jc.peek() == '"') {
+                            std::string s = jc.parse_string();
+                            if (!s.empty()) req.stop.push_back(std::move(s));
+                        } else {
+                            jc.skip_value();
+                        }
+                        if (!jc.eat(',')) break;
+                    }
+                    jc.eat(']');
+                }
+            } else {
+                jc.skip_value();
+            }
         } else if (key == "reasoning_strength" || key == "reasoning_effort") {
             if (jc.peek() == '"') req.strength = jc.parse_string();
             else jc.skip_value();
@@ -824,7 +943,8 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
     if (::bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0) { std::perror("bind"); ::close(srv); return 1; }
     if (::listen(srv, 16) != 0) { std::perror("listen"); ::close(srv); return 1; }
 
-    std::fprintf(stderr, "puli-780m: OpenAI HTTP server listening on http://%s:%d/v1 (ATEM tools + multithreaded)\n", host.c_str(), port);
+    engine.enable_disk_kv_cache(true);
+    std::fprintf(stderr, "puli-780m: OpenAI HTTP server + WebUI listening on http://%s:%d/ (ATEM tools, Keep-Alive, disk KV)\n", host.c_str(), port);
     std::mutex eng_mtx;
     std::atomic<int> active_conns{0};
     constexpr int MAX_CONNS = 32;
@@ -843,61 +963,87 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
         int nodelay = 1;
         ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-        std::string raw;
+        std::string pending;
         char buf[8192];
-        size_t header_end = std::string::npos;
-        size_t content_len = 0;
-        bool is_chunked = false;
 
-        while (true) {
-            ssize_t r = ::recv(cli, buf, sizeof(buf), 0);
-            if (r <= 0) break;
-            raw.append(buf, (size_t)r);
-            if (header_end == std::string::npos) {
-                header_end = raw.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
-                    is_chunked = contains_ci(raw, header_end, "transfer-encoding: chunked");
-                    for (size_t i = 0; i + 15 <= header_end; ++i) {
-                        if (strncasecmp(raw.c_str() + i, "content-length:", 15) == 0) {
-                            content_len = (size_t)std::strtoull(raw.c_str() + i + 15, nullptr, 10);
-                            break;
-                        }
+        // Pass 18: HTTP/1.1 Keep-Alive loop
+        for (int req_idx = 0; req_idx < 64; ++req_idx) {
+            std::string raw = std::move(pending);
+            pending.clear();
+            size_t header_end = raw.find("\r\n\r\n");
+            size_t content_len = 0;
+            bool is_chunked = false;
+            bool parsed_hdr = false;
+
+            auto parse_hdr_meta = [&]() {
+                if (parsed_hdr || header_end == std::string::npos) return;
+                parsed_hdr = true;
+                is_chunked = contains_ci(raw, header_end, "transfer-encoding: chunked");
+                for (size_t i = 0; i + 15 <= header_end; ++i) {
+                    if (strncasecmp(raw.c_str() + i, "content-length:", 15) == 0) {
+                        content_len = (size_t)std::strtoull(raw.c_str() + i + 15, nullptr, 10);
+                        break;
                     }
                 }
-            }
-            if (header_end != std::string::npos) {
-                if (is_chunked) {
-                    if (raw.find("0\r\n\r\n", header_end + 4) != std::string::npos) break;
-                } else if (raw.size() >= header_end + 4 + content_len) {
-                    break;
+            };
+            parse_hdr_meta();
+
+            while (true) {
+                if (header_end != std::string::npos) {
+                    if (is_chunked) {
+                        if (raw.find("0\r\n\r\n", header_end + 4) != std::string::npos) break;
+                    } else if (raw.size() >= header_end + 4 + content_len) {
+                        break;
+                    }
+                }
+                ssize_t r = ::recv(cli, buf, sizeof(buf), 0);
+                if (r <= 0) break;
+                raw.append(buf, (size_t)r);
+                if (header_end == std::string::npos) {
+                    header_end = raw.find("\r\n\r\n");
+                    parse_hdr_meta();
                 }
             }
-        }
 
-        if (raw.empty()) return;
+            if (raw.empty() || header_end == std::string::npos) return;
+            if (!is_chunked && raw.size() > header_end + 4 + content_len) {
+                pending = raw.substr(header_end + 4 + content_len);
+                raw.resize(header_end + 4 + content_len);
+            }
 
-        if (raw.rfind("OPTIONS ", 0) == 0) {
-            std::string opt =
-                "HTTP/1.1 204 No Content\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                "Connection: close\r\n\r\n";
-            (void)send_all(cli, opt);
-            return;
-        }
-        if (raw.rfind("GET /health", 0) == 0) {
-            send_json(cli, 200, "{\"status\":\"ok\",\"model\":\"loyal-puli-30b\"}");
-            return;
-        }
-        if (raw.rfind("GET /v1/models", 0) == 0) {
-            send_json(cli, 200, "{\"object\":\"list\",\"data\":[{\"id\":\"loyal-puli-30b\",\"object\":\"model\"}]}");
-            return;
-        }
-        if (raw.rfind("POST /v1/chat/completions", 0) != 0 || header_end == std::string::npos) {
-            send_json(cli, 404, "{\"error\":\"not found\"}");
-            return;
-        }
+            const bool keep_alive = !contains_ci(raw, header_end, "connection: close");
+
+            if (raw.rfind("OPTIONS ", 0) == 0) {
+                std::string opt =
+                    std::string("HTTP/1.1 204 No Content\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                    "Content-Length: 0\r\n"
+                    "Connection: ") + (keep_alive ? "keep-alive" : "close") + "\r\n\r\n";
+                if (!send_all(cli, opt) || !keep_alive) return;
+                continue;
+            }
+            if (raw.rfind("GET / ", 0) == 0 || raw.rfind("GET /index.html", 0) == 0 || raw.rfind("HEAD / ", 0) == 0) {
+                send_html(cli, PULI_WEBUI_HTML, keep_alive);
+                if (!keep_alive) return;
+                continue;
+            }
+            if (raw.rfind("GET /health", 0) == 0) {
+                send_json(cli, 200, "{\"status\":\"ok\",\"model\":\"loyal-puli-30b\"}", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            }
+            if (raw.rfind("GET /v1/models", 0) == 0) {
+                send_json(cli, 200, "{\"object\":\"list\",\"data\":[{\"id\":\"loyal-puli-30b\",\"object\":\"model\"}]}", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            }
+            if (raw.rfind("POST /v1/chat/completions", 0) != 0) {
+                send_json(cli, 404, "{\"error\":\"not found\"}", keep_alive);
+                if (!keep_alive) return;
+                continue;
+            }
 
         std::string body = raw.substr(header_end + 4);
         if (is_chunked) body = decode_chunked(body);
@@ -910,6 +1056,8 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
         GenerateParams gp;
         gp.max_tokens = req.max_tokens;
         gp.temperature = req.temperature;
+        gp.presence_penalty = req.presence_penalty;
+        gp.repetition_penalty = req.repetition_penalty;
         gp.seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() | 1ULL;
 
         bool aborted = false;
@@ -1017,11 +1165,36 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                             if (!emit_text_delta(field, seg)) return false;
                             break;
                         }
-                        // Pass 16: Zero-delay smart SSE flush — only hold back from '<' in trailing 24 bytes!
+                        // Pass 18: Check OpenAI stop sequences on content channel (state == 2)
+                        if (state == 2 && !req.stop.empty()) {
+                            size_t best_sp = std::string::npos;
+                            for (const auto& sw : req.stop) {
+                                size_t sp = buf_str.find(sw);
+                                if (sp != std::string::npos && (best_sp == std::string::npos || sp < best_sp)) best_sp = sp;
+                            }
+                            if (best_sp != std::string::npos) {
+                                std::string seg = buf_str.substr(0, best_sp);
+                                buf_str.clear();
+                                (void)emit_text_delta(field, seg);
+                                return false; // clean stop!
+                            }
+                        }
+                        // Pass 16/18: Zero-delay smart SSE flush — hold back from '<' or partial stop prefix
                         constexpr size_t KEEP = 24;
                         size_t tail_start = (buf_str.size() > KEEP) ? (buf_str.size() - KEEP) : 0;
                         size_t lt_pos = buf_str.find('<', tail_start);
                         size_t safe = (lt_pos != std::string::npos) ? lt_pos : buf_str.size();
+                        if (state == 2 && !req.stop.empty()) {
+                            for (const auto& sw : req.stop) {
+                                size_t max_k = std::min(sw.size() - 1, buf_str.size());
+                                for (size_t k = max_k; k >= 1; --k) {
+                                    if (buf_str.compare(buf_str.size() - k, k, sw, 0, k) == 0) {
+                                        safe = std::min(safe, buf_str.size() - k);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         // Never split a multi-byte UTF-8 sequence at the end of safe
                         if (safe > 0 && safe == buf_str.size()) {
                             size_t c = safe;
@@ -1093,8 +1266,18 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
             }
         } else {
             std::vector<int> gen;
+            std::string run_acc;
             st = engine.generate(ids, gp, [&](int tid) -> bool {
                 gen.push_back(tid);
+                if (!req.stop.empty()) {
+                    run_acc += tok.decode_token(tid);
+                    size_t pm = run_acc.rfind(tok_msg);
+                    if (pm != std::string::npos) {
+                        for (const auto& sw : req.stop) {
+                            if (run_acc.find(sw, pm + tok_msg.size()) != std::string::npos) return false;
+                        }
+                    }
+                }
                 return true;
             });
             std::string full = tok.decode(gen, false);
@@ -1123,6 +1306,14 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                     if (!reason.empty()) reason.push_back('\n');
                     reason += seg;
                 } else if (recip == "user" || recip == "commentary") {
+                    if (!req.stop.empty()) {
+                        size_t best_sp = std::string::npos;
+                        for (const auto& sw : req.stop) {
+                            size_t sp = seg.find(sw);
+                            if (sp != std::string::npos && (best_sp == std::string::npos || sp < best_sp)) best_sp = sp;
+                        }
+                        if (best_sp != std::string::npos) seg.resize(best_sp);
+                    }
                     if (!content.empty()) content.push_back('\n');
                     content += seg;
                 } else {
@@ -1154,7 +1345,7 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                  << "\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
                  << ",\"completion_tokens\":" << st.generated_tokens
                  << ",\"total_tokens\":" << (st.prompt_tokens + st.generated_tokens) << "}}";
-            send_json(cli, 200, resp.str());
+            send_json(cli, 200, resp.str(), keep_alive);
         }
 
         int new_toks = st.prompt_tokens - st.cached_tokens;
@@ -1168,6 +1359,8 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
             std::fprintf(stderr, "puli-780m: tool_parse_miss: %s\n", tool_debug_tail.c_str());
         }
         std::fflush(stderr);
+        if (req.stream || !keep_alive) return;
+        }
     };
 
     while (true) {

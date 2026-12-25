@@ -71,8 +71,10 @@ struct GenerateParams {
     float temperature = 0.0f;
     float top_p = 0.95f;
     int top_k = 64;
+    float presence_penalty = 0.0f;    // Pass 18: subtract from logits of tokens seen in recent generation
+    float repetition_penalty = 1.0f;  // Pass 18: divide (>0) / multiply (<0) logits of seen tokens
     uint64_t seed = 42;
-    bool speculative = true;   // 4-gram prompt lookup or DFlash-2 speculative decoding
+    bool speculative = true;   // O(1) LZ77 suffix lookup or DFlash-2 speculative decoding
     int draft_len = 3;         // DFlash-2 draft tokens per step (1..15)
 };
 
@@ -120,6 +122,11 @@ public:
     // Built-in HIP event micro-profiler (B=1 decode + B=PULI_MAX_BATCH prefill)
     void profile_breakdown();
 
+    // Pass 18: Disk-backed KV prefix cache (~/.cache/puli-780m/kv_prefix_v1.bin)
+    void enable_disk_kv_cache(bool enable, const std::string& path = "");
+    bool save_disk_kv_cache();
+    bool load_disk_kv_cache();
+
     int max_ctx() const { return max_ctx_; }
     size_t vram_bytes() const { return total_gpu_bytes_; }
 
@@ -129,9 +136,21 @@ private:
     void* gpu_upload_async(const void* src, size_t nbytes);
     void emit_step_kernels(bool compute_logits, hipStream_t stream);
     void build_graphs();
-    int sample_from_logits(const GenerateParams& params, uint64_t& rng_state);
+    int sample_from_logits(const GenerateParams& params, uint64_t& rng_state, const std::vector<int>* recent_gen = nullptr);
     void save_prefix_slot();
     bool restore_prefix_slot(int slot_idx, size_t keep_len);
+    void compact_kv_sink();
+
+    // Pass 18: Single-slab GPU arena allocator (cuts ~1,500 hipMalloc ioctls -> ~7 slabs!)
+    struct GpuSlab {
+        uint8_t* base = nullptr;
+        size_t cap = 0;
+        size_t used = 0;
+    };
+    std::vector<GpuSlab> gpu_slabs_;
+    bool disk_kv_enabled_ = false;
+    std::string disk_kv_path_;
+    size_t disk_kv_saved_len_ = 0;
 
     // Pass 12-14: Multi-slot Host-RAM LRU KV Prefix Cache (supports FP16 and INT8 KV!)
     struct KvPrefixSlot {

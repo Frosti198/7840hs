@@ -5,8 +5,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <sys/stat.h>
+#include <thread>
 
 #define HIP_CHECK(call) do { \
     hipError_t err__ = (call); \
@@ -17,22 +20,36 @@
 } while (0)
 
 PuliEngine::~PuliEngine() {
+    if (disk_kv_enabled_) {
+        (void)save_disk_kv_cache();
+    }
     if (exec_decode_)  (void)hipGraphExecDestroy(exec_decode_);
     if (graph_decode_) (void)hipGraphDestroy(graph_decode_);
     if (exec_prefill_) (void)hipGraphExecDestroy(exec_prefill_);
     if (graph_prefill_)(void)hipGraphDestroy(graph_prefill_);
     if (stream_)       (void)hipStreamDestroy(stream_);
+    for (auto& sl : gpu_slabs_) {
+        if (sl.base) (void)hipFree(sl.base);
+    }
     for (void* p : gpu_allocs_) {
         (void)hipFree(p);
     }
 }
 
 void* PuliEngine::gpu_alloc(size_t nbytes) {
-    void* ptr = nullptr;
-    HIP_CHECK(hipMalloc(&ptr, nbytes));
-    gpu_allocs_.push_back(ptr);
-    total_gpu_bytes_ += nbytes;
-    return ptr;
+    // Pass 18: 256B-aligned GPU slab arena (replaces ~1,500 hipMalloc ioctls with ~7-8 slabs!)
+    const size_t aligned = (nbytes + 255ULL) & ~255ULL;
+    if (gpu_slabs_.empty() || gpu_slabs_.back().cap - gpu_slabs_.back().used < aligned) {
+        size_t slab_cap = std::max<size_t>(aligned, 1024ULL << 20);
+        uint8_t* ptr = nullptr;
+        HIP_CHECK(hipMalloc(&ptr, slab_cap));
+        gpu_slabs_.push_back({ptr, slab_cap, 0});
+    }
+    auto& sl = gpu_slabs_.back();
+    void* out = sl.base + sl.used;
+    sl.used += aligned;
+    total_gpu_bytes_ += aligned;
+    return out;
 }
 
 void* PuliEngine::gpu_upload(const void* src, size_t nbytes) {
@@ -390,7 +407,10 @@ void PuliEngine::build_graphs() {
 }
 
 int PuliEngine::forward_token(int token_id, bool compute_logits, bool sync_argmax) {
-    if (!h2o_kv_ && pos_ >= max_ctx_) return 200001; // EOS (H2O mode supports infinite context!)
+    if (!h2o_kv_ && pos_ >= max_ctx_) {
+        if (max_ctx_ >= 1024) compact_kv_sink();
+        else return 200001;
+    }
     int cur_pos = pos_;
     HIP_CHECK(hipMemcpyAsync(d_token_, &token_id, sizeof(int), hipMemcpyHostToDevice, stream_));
     HIP_CHECK(hipMemcpyAsync(d_pos_,   &cur_pos,  sizeof(int), hipMemcpyHostToDevice, stream_));
@@ -417,6 +437,9 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
     if (B == 1 && !capture_taps) {
         int r = forward_token(token_ids[0], compute_logits);
         return compute_logits ? std::vector<int>{r} : std::vector<int>{};
+    }
+    if (!h2o_kv_ && pos_ + B > max_ctx_ && max_ctx_ >= 1024) {
+        compact_kv_sink();
     }
     int pos_base = pos_;
     HIP_CHECK(hipMemcpyAsync(d_token_, token_ids, (size_t)B * sizeof(int), hipMemcpyHostToDevice, stream_));
@@ -752,25 +775,87 @@ void PuliEngine::profile_breakdown() {
         t_emb,  100.0 * t_emb  / tot);
 }
 
-int PuliEngine::sample_from_logits(const GenerateParams& params, uint64_t& rng) {
+int PuliEngine::sample_from_logits(const GenerateParams& params, uint64_t& rng, const std::vector<int>* recent_gen) {
     // xorshift64*
     rng ^= rng >> 12;
     rng ^= rng << 25;
     rng ^= rng >> 27;
     double u = (double)(rng * 0x2545F4914F6CDD1DULL) / (double)UINT64_MAX;
 
-    // Pass 11: GPU Top-K / Top-P sampling fast path (4-byte D2H instead of 808 KB + CPU partial_sort!)
+    const bool has_penalty = recent_gen && !recent_gen->empty() &&
+                             (params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f);
+
+    // Pass 11/18: GPU Top-K / Top-P sampling fast path (4B D2H without penalty; 512B D2H with penalty!)
     if (params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K) {
-        puli_sample_topk_topp_f32(
-            d_logits_, PuliConfig::VOCAB, params.top_k,
-            params.temperature, params.top_p,
-            PuliConfig::OUT_MULT, PuliConfig::SOFTCAP, (float)u,
-            d_sample_vals_, d_sample_ids_, d_argmax_, stream_
+        if (!has_penalty) {
+            puli_sample_topk_topp_f32(
+                d_logits_, PuliConfig::VOCAB, params.top_k,
+                params.temperature, params.top_p,
+                PuliConfig::OUT_MULT, PuliConfig::SOFTCAP, (float)u,
+                d_sample_vals_, d_sample_ids_, d_argmax_, stream_
+            );
+            int out_tok = 0;
+            HIP_CHECK(hipMemcpyAsync(&out_tok, d_argmax_, sizeof(int), hipMemcpyDeviceToHost, stream_));
+            HIP_CHECK(hipStreamSynchronize(stream_));
+            return out_tok;
+        }
+        const int K = params.top_k;
+        puli_extract_topk_batch_f32(
+            d_logits_, PuliConfig::VOCAB, 1, K,
+            PuliConfig::OUT_MULT, PuliConfig::SOFTCAP,
+            d_sample_vals_, d_sample_ids_,
+            d_spec_vals_, d_spec_ids_, stream_
         );
-        int out_tok = 0;
-        HIP_CHECK(hipMemcpyAsync(&out_tok, d_argmax_, sizeof(int), hipMemcpyDeviceToHost, stream_));
+        float h_vals[PULI_SAMPLE_MAX_K];
+        int   h_ids[PULI_SAMPLE_MAX_K];
+        HIP_CHECK(hipMemcpyAsync(h_vals, d_spec_vals_, (size_t)K * sizeof(float), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipMemcpyAsync(h_ids,  d_spec_ids_,  (size_t)K * sizeof(int),   hipMemcpyDeviceToHost, stream_));
         HIP_CHECK(hipStreamSynchronize(stream_));
-        return out_tok;
+
+        const size_t rstart = (recent_gen->size() > 256) ? (recent_gen->size() - 256) : 0;
+        for (int k = 0; k < K; ++k) {
+            int tid = h_ids[k];
+            bool seen = false;
+            for (size_t r = rstart; r < recent_gen->size(); ++r) {
+                if ((*recent_gen)[r] == tid) { seen = true; break; }
+            }
+            if (seen) {
+                if (params.repetition_penalty != 1.0f) {
+                    h_vals[k] = (h_vals[k] > 0.0f) ? (h_vals[k] / params.repetition_penalty)
+                                                   : (h_vals[k] * params.repetition_penalty);
+                }
+                if (params.presence_penalty != 0.0f) {
+                    h_vals[k] -= params.presence_penalty;
+                }
+            }
+        }
+        // Re-sort top-K after penalty
+        int order[PULI_SAMPLE_MAX_K];
+        for (int k = 0; k < K; ++k) order[k] = k;
+        std::sort(order, order + K, [&](int a, int b) { return h_vals[a] > h_vals[b]; });
+
+        float max_l = h_vals[order[0]];
+        float probs[PULI_SAMPLE_MAX_K];
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            probs[k] = std::exp((h_vals[order[k]] - max_l) / params.temperature);
+            sum += probs[k];
+        }
+        float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        float cum = 0.0f;
+        int cut = K;
+        for (int k = 0; k < K; ++k) {
+            probs[k] *= inv_sum;
+            cum += probs[k];
+            if (cum >= params.top_p) { cut = k + 1; break; }
+        }
+        float r = (float)u * cum;
+        float acc = 0.0f;
+        for (int k = 0; k < cut; ++k) {
+            acc += probs[k];
+            if (r <= acc) return h_ids[order[k]];
+        }
+        return h_ids[order[0]];
     }
 
     get_logits(h_logits_);
@@ -911,6 +996,170 @@ bool PuliEngine::restore_prefix_slot(int slot_idx, size_t keep_len) {
     return true;
 }
 
+// Pass 18: Graceful 32K Attention-Sink KV Compaction (keeps first 64 sink tokens + trailing window!)
+void PuliEngine::compact_kv_sink() {
+    if (h2o_kv_ || max_ctx_ < 1024) return;
+    constexpr int SINK = 64;
+    const int keep_tail = max_ctx_ - 512;
+    if (pos_ <= SINK + keep_tail) return;
+    const int src_start = pos_ - keep_tail;
+
+    // Shift GPU KV cache per layer in chunks (handles overlapping src/dst safely via temp chunking or non-overlapping?)
+    // Note: src_start - SINK >= 448 slots, wait: src_start..pos_ overlaps dst=SINK..SINK+keep_tail!
+    // Copy in non-overlapping chunks of size `step = src_start - SINK` forward so hipMemcpyDeviceToDevice never aliases!
+    const int step = src_start - SINK;
+    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+        for (int off = 0; off < keep_tail; off += step) {
+            int cnt = std::min(step, keep_tail - off);
+            size_t dst_slot = (size_t)(SINK + off);
+            size_t src_slot = (size_t)(src_start + off);
+            if (int8_kv_) {
+                size_t kb = (size_t)cnt * PuliConfig::KV_DIM * sizeof(int8_t);
+                size_t sb = (size_t)cnt * PuliConfig::NUM_KV * sizeof(__half);
+                HIP_CHECK(hipMemcpyAsync(d_k_cache_i8_[i] + dst_slot * PuliConfig::KV_DIM, d_k_cache_i8_[i] + src_slot * PuliConfig::KV_DIM, kb, hipMemcpyDeviceToDevice, stream_));
+                HIP_CHECK(hipMemcpyAsync(d_v_cache_i8_[i] + dst_slot * PuliConfig::KV_DIM, d_v_cache_i8_[i] + src_slot * PuliConfig::KV_DIM, kb, hipMemcpyDeviceToDevice, stream_));
+                HIP_CHECK(hipMemcpyAsync(d_k_scale_[i]    + dst_slot * PuliConfig::NUM_KV, d_k_scale_[i]    + src_slot * PuliConfig::NUM_KV, sb, hipMemcpyDeviceToDevice, stream_));
+                HIP_CHECK(hipMemcpyAsync(d_v_scale_[i]    + dst_slot * PuliConfig::NUM_KV, d_v_scale_[i]    + src_slot * PuliConfig::NUM_KV, sb, hipMemcpyDeviceToDevice, stream_));
+            } else {
+                size_t kb = (size_t)cnt * PuliConfig::KV_DIM * sizeof(__half);
+                HIP_CHECK(hipMemcpyAsync(d_k_cache_[i] + dst_slot * PuliConfig::KV_DIM, d_k_cache_[i] + src_slot * PuliConfig::KV_DIM, kb, hipMemcpyDeviceToDevice, stream_));
+                HIP_CHECK(hipMemcpyAsync(d_v_cache_[i] + dst_slot * PuliConfig::KV_DIM, d_v_cache_[i] + src_slot * PuliConfig::KV_DIM, kb, hipMemcpyDeviceToDevice, stream_));
+            }
+        }
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    if ((int)cached_ids_.size() >= pos_) {
+        std::vector<int> compacted;
+        compacted.reserve(SINK + keep_tail);
+        compacted.insert(compacted.end(), cached_ids_.begin(), cached_ids_.begin() + SINK);
+        compacted.insert(compacted.end(), cached_ids_.begin() + src_start, cached_ids_.begin() + pos_);
+        cached_ids_.swap(compacted);
+    } else {
+        cached_ids_.clear();
+    }
+    pos_ = SINK + keep_tail;
+    std::fprintf(stderr, "puli-780m: 32K sink-compacted KV cache (%d -> %d tokens, kept %d sinks + %d tail)\n",
+                 src_start + keep_tail, pos_, SINK, keep_tail);
+}
+
+// Pass 18: Disk-Backed KV Prefix Cache (~/.cache/puli-780m/kv_prefix_v1.bin)
+struct DiskKvHeader {
+    char     magic[8];
+    uint32_t int8_kv;
+    uint32_t max_ctx;
+    uint32_t num_layers;
+    uint32_t num_tokens;
+    uint64_t kv_bytes;
+    uint64_t sc_bytes;
+};
+
+void PuliEngine::enable_disk_kv_cache(bool enable, const std::string& path) {
+    disk_kv_enabled_ = enable;
+    if (!enable) return;
+    if (!path.empty()) {
+        disk_kv_path_ = path;
+    } else {
+        const char* home = std::getenv("HOME");
+        std::string dir = (home ? std::string(home) : "/tmp") + "/.cache/puli-780m";
+        (void)mkdir(((home ? std::string(home) : "/tmp") + "/.cache").c_str(), 0755);
+        (void)mkdir(dir.c_str(), 0755);
+        disk_kv_path_ = dir + "/kv_prefix_v1.bin";
+    }
+    (void)load_disk_kv_cache();
+}
+
+bool PuliEngine::save_disk_kv_cache() {
+    if (!disk_kv_enabled_ || h2o_kv_ || disk_kv_path_.empty()) return false;
+    // Snapshot active GPU KV into LRU slots first so we always persist the best prefix
+    if (cached_ids_.size() >= 128) save_prefix_slot();
+    if (prefix_slots_.empty()) return false;
+
+    int best = -1;
+    size_t best_len = 0;
+    for (int s = 0; s < (int)prefix_slots_.size(); ++s) {
+        size_t kv_b = int8_kv_ ? (prefix_slots_[s].kv_i8_host.size() * sizeof(int8_t) + prefix_slots_[s].kv_sc_host.size() * sizeof(__half))
+                               : (prefix_slots_[s].kv_host.size() * sizeof(__half));
+        if (kv_b <= (512ULL << 20) && prefix_slots_[s].tokens.size() > best_len) {
+            best_len = prefix_slots_[s].tokens.size();
+            best = s;
+        }
+    }
+    if (best < 0 || best_len == disk_kv_saved_len_) return false;
+
+    const auto& slot = prefix_slots_[best];
+    DiskKvHeader hdr{};
+    std::memcpy(hdr.magic, "PULIKV1\0", 8);
+    hdr.int8_kv    = int8_kv_ ? 1u : 0u;
+    hdr.max_ctx    = (uint32_t)max_ctx_;
+    hdr.num_layers = (uint32_t)PuliConfig::NUM_LAYERS;
+    hdr.num_tokens = (uint32_t)slot.tokens.size();
+    hdr.kv_bytes   = int8_kv_ ? (uint64_t)(slot.kv_i8_host.size() * sizeof(int8_t))
+                              : (uint64_t)(slot.kv_host.size() * sizeof(__half));
+    hdr.sc_bytes   = int8_kv_ ? (uint64_t)(slot.kv_sc_host.size() * sizeof(__half)) : 0ULL;
+
+    std::string tmp_path = disk_kv_path_ + ".tmp";
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, f) == 1) &&
+              (std::fwrite(slot.tokens.data(), sizeof(int), slot.tokens.size(), f) == slot.tokens.size());
+    if (ok && hdr.kv_bytes > 0) {
+        const void* kv_ptr = int8_kv_ ? (const void*)slot.kv_i8_host.data() : (const void*)slot.kv_host.data();
+        ok = (std::fwrite(kv_ptr, 1, (size_t)hdr.kv_bytes, f) == (size_t)hdr.kv_bytes);
+    }
+    if (ok && hdr.sc_bytes > 0) {
+        ok = (std::fwrite(slot.kv_sc_host.data(), 1, (size_t)hdr.sc_bytes, f) == (size_t)hdr.sc_bytes);
+    }
+    std::fclose(f);
+    if (!ok) { std::remove(tmp_path.c_str()); return false; }
+    if (std::rename(tmp_path.c_str(), disk_kv_path_.c_str()) != 0) { std::remove(tmp_path.c_str()); return false; }
+
+    disk_kv_saved_len_ = best_len;
+    std::fprintf(stderr, "puli-780m: saved disk KV cache (%zu tokens, %.1f MiB -> %s)\n",
+                 best_len, (double)(hdr.kv_bytes + hdr.sc_bytes) / (1024.0 * 1024.0), disk_kv_path_.c_str());
+    return true;
+}
+
+bool PuliEngine::load_disk_kv_cache() {
+    if (h2o_kv_ || disk_kv_path_.empty()) return false;
+    FILE* f = std::fopen(disk_kv_path_.c_str(), "rb");
+    if (!f) return false;
+
+    auto t0 = std::chrono::steady_clock::now();
+    DiskKvHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 ||
+        std::memcmp(hdr.magic, "PULIKV1\0", 8) != 0 ||
+        hdr.int8_kv != (int8_kv_ ? 1u : 0u) ||
+        hdr.num_layers != (uint32_t)PuliConfig::NUM_LAYERS ||
+        hdr.num_tokens < 128 || (int)hdr.num_tokens > max_ctx_) {
+        std::fclose(f);
+        return false;
+    }
+
+    KvPrefixSlot slot;
+    slot.tokens.resize(hdr.num_tokens);
+    bool ok = (std::fread(slot.tokens.data(), sizeof(int), hdr.num_tokens, f) == hdr.num_tokens);
+    if (ok && int8_kv_) {
+        slot.kv_i8_host.resize((size_t)hdr.kv_bytes);
+        slot.kv_sc_host.resize((size_t)(hdr.sc_bytes / sizeof(__half)));
+        ok = (std::fread(slot.kv_i8_host.data(), 1, (size_t)hdr.kv_bytes, f) == (size_t)hdr.kv_bytes) &&
+             (std::fread(slot.kv_sc_host.data(), 1, (size_t)hdr.sc_bytes, f) == (size_t)hdr.sc_bytes);
+    } else if (ok) {
+        slot.kv_host.resize((size_t)(hdr.kv_bytes / sizeof(__half)));
+        ok = (std::fread(slot.kv_host.data(), 1, (size_t)hdr.kv_bytes, f) == (size_t)hdr.kv_bytes);
+    }
+    std::fclose(f);
+    if (!ok) return false;
+
+    slot.last_used = ++prefix_lru_tick_;
+    prefix_slots_.clear();
+    prefix_slots_.push_back(std::move(slot));
+    disk_kv_saved_len_ = hdr.num_tokens;
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "puli-780m: loaded disk KV cache (%u tokens, %.1f MiB) in %.1f ms\n",
+                 hdr.num_tokens, (double)(hdr.kv_bytes + hdr.sc_bytes) / (1024.0 * 1024.0), ms);
+    return true;
+}
+
 GenerateStats PuliEngine::generate(
     const std::vector<int>& prompt_ids,
     const GenerateParams& params,
@@ -984,6 +1233,12 @@ GenerateStats PuliEngine::generate(
     }
     auto tp1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+    // Pass 18: Auto-persist disk KV cache when a significant new prefix (>= 128 tokens) was computed
+    if (disk_kv_enabled_ && !h2o_kv_ && !use_dflash &&
+        cached_ids_.size() >= 128 &&
+        (cached_ids_.size() >= disk_kv_saved_len_ + 128 || disk_kv_saved_len_ == 0)) {
+        (void)save_disk_kv_cache();
+    }
 
     // Pass 16 (Track 2B): O(1) LZ77 3-gram suffix hash index + longest-match (12..3-gram) + ATEM structural drafter (0 VRAM!)
     static constexpr uint32_t SPEC_HASH_BITS = 16;
@@ -1059,13 +1314,16 @@ GenerateStats PuliEngine::generate(
     auto td0 = std::chrono::steady_clock::now();
     int step = 0;
     bool need_first_emit = true;
+    std::vector<int> recent_gen;
+    recent_gen.reserve((size_t)params.max_tokens);
 
     while (step < params.max_tokens) {
         if (need_first_emit) {
             need_first_emit = false;
-            if (params.temperature > 0.0f) tok = sample_from_logits(params, rng);
+            if (params.temperature > 0.0f) tok = sample_from_logits(params, rng, &recent_gen);
             if (tok == 200001 || tok == 200008) break;
             push_hist(tok);
+            recent_gen.push_back(tok);
             st.generated_tokens++;
             step++;
             if (!on_token(tok)) break;
@@ -1118,8 +1376,9 @@ GenerateStats PuliEngine::generate(
             }
         }
 
-        // Path B: Pass 16 Zero-VRAM O(1) Suffix-Hash + Adaptive Draft + ATEM Framing (greedy AND temp>0 Leviathan exact!)
-        const bool can_spec_sample = (params.temperature <= 0.0f) || (params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K);
+        // Path B: Pass 16/18 Zero-VRAM O(1) Suffix-Hash + Adaptive Draft + ATEM Framing
+        const bool has_penalty = (params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f);
+        const bool can_spec_sample = (params.temperature <= 0.0f) || (!has_penalty && params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K);
         if (!use_dflash && params.speculative && can_spec_sample && (params.max_tokens - step) >= 2) {
             int max_d = std::min(cur_max_d, params.max_tokens - step - 1);
             auto draft = find_ngram_draft(max_d);
@@ -1278,13 +1537,14 @@ GenerateStats PuliEngine::generate(
         int in_tok = tok;
         if (params.temperature > 0.0f) {
             (void)forward_token(in_tok, true, false);
-            tok = sample_from_logits(params, rng);
+            tok = sample_from_logits(params, rng, &recent_gen);
         } else {
             tok = forward_token(in_tok, true, true);
         }
         if (!h2o_kv_ && !use_dflash) cached_ids_.push_back(in_tok);
         if (tok == 200001 || tok == 200008) break;
         push_hist(tok);
+        recent_gen.push_back(tok);
         st.generated_tokens++;
         step++;
         if (!on_token(tok)) break;

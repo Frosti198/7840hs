@@ -444,7 +444,7 @@ __global__ void k_centered_rmsnorm_res_add(
     }
 }
 
-// Keep puli_centered_rmsnorm_res_add_f32 for final layer (no next norm)
+// Pass 18: Single-pass register-cached B=1 res_add + next RMSNorm (reads branch & x ONCE instead of twice!)
 __global__ void k_res_add_and_next_rmsnorm(
     float* __restrict__ x,
     const float* __restrict__ branch,
@@ -462,36 +462,53 @@ __global__ void k_res_add_and_next_rmsnorm(
     const float4* br4  = reinterpret_cast<const float4*>(branch);
     float4*       out4 = reinterpret_cast<float4*>(norm_out);
 
+    float4 b_reg[7];
+    float4 x_reg[7];
+
     float ss_br = 0.0f;
-    for (int i = tid; i < dim4; i += blockDim.x) {
-        float4 v = br4[i];
-        ss_br = __builtin_fmaf(v.x, v.x, __builtin_fmaf(v.y, v.y, __builtin_fmaf(v.z, v.z, __builtin_fmaf(v.w, v.w, ss_br))));
+    #pragma unroll
+    for (int k = 0; k < 7; ++k) {
+        int i = tid + k * 256;
+        if (i < dim4) {
+            float4 v = br4[i];
+            b_reg[k] = v;
+            ss_br = __builtin_fmaf(v.x, v.x, __builtin_fmaf(v.y, v.y, __builtin_fmaf(v.z, v.z, __builtin_fmaf(v.w, v.w, ss_br))));
+        }
     }
     float inv_post = rsqrtf(block_reduce_sum(ss_br, s_red) / (float)dim + post_eps);
 
     float ss_x = 0.0f;
-    for (int i = tid; i < dim4; i += blockDim.x) {
-        float4 xv = x4[i];
-        float4 bv = br4[i];
-        int base = i << 2;
-        xv.x = __builtin_fmaf(bv.x * inv_post, 1.0f + float(w_post[base + 0]), xv.x);
-        xv.y = __builtin_fmaf(bv.y * inv_post, 1.0f + float(w_post[base + 1]), xv.y);
-        xv.z = __builtin_fmaf(bv.z * inv_post, 1.0f + float(w_post[base + 2]), xv.z);
-        xv.w = __builtin_fmaf(bv.w * inv_post, 1.0f + float(w_post[base + 3]), xv.w);
-        x4[i] = xv;
-        ss_x = __builtin_fmaf(xv.x, xv.x, __builtin_fmaf(xv.y, xv.y, __builtin_fmaf(xv.z, xv.z, __builtin_fmaf(xv.w, xv.w, ss_x))));
+    #pragma unroll
+    for (int k = 0; k < 7; ++k) {
+        int i = tid + k * 256;
+        if (i < dim4) {
+            float4 xv = x4[i];
+            float4 bv = b_reg[k];
+            int base = i << 2;
+            xv.x = __builtin_fmaf(bv.x * inv_post, 1.0f + float(w_post[base + 0]), xv.x);
+            xv.y = __builtin_fmaf(bv.y * inv_post, 1.0f + float(w_post[base + 1]), xv.y);
+            xv.z = __builtin_fmaf(bv.z * inv_post, 1.0f + float(w_post[base + 2]), xv.z);
+            xv.w = __builtin_fmaf(bv.w * inv_post, 1.0f + float(w_post[base + 3]), xv.w);
+            x_reg[k] = xv;
+            x4[i] = xv;
+            ss_x = __builtin_fmaf(xv.x, xv.x, __builtin_fmaf(xv.y, xv.y, __builtin_fmaf(xv.z, xv.z, __builtin_fmaf(xv.w, xv.w, ss_x))));
+        }
     }
     float inv_next = rsqrtf(block_reduce_sum(ss_x, s_red) / (float)dim + next_eps);
 
-    for (int i = tid; i < dim4; i += blockDim.x) {
-        float4 xv = x4[i];
-        int base = i << 2;
-        out4[i] = make_float4(
-            xv.x * inv_next * (1.0f + float(w_next[base + 0])),
-            xv.y * inv_next * (1.0f + float(w_next[base + 1])),
-            xv.z * inv_next * (1.0f + float(w_next[base + 2])),
-            xv.w * inv_next * (1.0f + float(w_next[base + 3]))
-        );
+    #pragma unroll
+    for (int k = 0; k < 7; ++k) {
+        int i = tid + k * 256;
+        if (i < dim4) {
+            float4 xv = x_reg[k];
+            int base = i << 2;
+            out4[i] = make_float4(
+                xv.x * inv_next * (1.0f + float(w_next[base + 0])),
+                xv.y * inv_next * (1.0f + float(w_next[base + 1])),
+                xv.z * inv_next * (1.0f + float(w_next[base + 2])),
+                xv.w * inv_next * (1.0f + float(w_next[base + 3]))
+            );
+        }
     }
 }
 
