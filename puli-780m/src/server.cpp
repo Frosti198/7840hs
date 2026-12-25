@@ -1,6 +1,7 @@
 #include "server.hpp"
 #include <arpa/inet.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -10,6 +11,8 @@
 #include <netinet/in.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -820,12 +823,22 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
     if (::bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0) { std::perror("bind"); ::close(srv); return 1; }
     if (::listen(srv, 16) != 0) { std::perror("listen"); ::close(srv); return 1; }
 
-    std::fprintf(stderr, "puli-780m: OpenAI HTTP server listening on http://%s:%d/v1 (ATEM tools enabled)\n", host.c_str(), port);
+    std::fprintf(stderr, "puli-780m: OpenAI HTTP server listening on http://%s:%d/v1 (ATEM tools + multithreaded)\n", host.c_str(), port);
     std::mutex eng_mtx;
+    std::atomic<int> active_conns{0};
+    constexpr int MAX_CONNS = 32;
 
-    while (true) {
-        int cli = ::accept(srv, nullptr, nullptr);
-        if (cli < 0) continue;
+    auto handle_client = [&](int cli) {
+        struct ConnGuard {
+            int fd;
+            std::atomic<int>& cnt;
+            ~ConnGuard() { ::close(fd); cnt.fetch_sub(1, std::memory_order_relaxed); }
+        } guard{cli, active_conns};
+
+        timeval tv{};
+        tv.tv_sec = 15;
+        tv.tv_usec = 0;
+        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
         std::string raw;
         char buf[8192];
@@ -858,6 +871,8 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
             }
         }
 
+        if (raw.empty()) return;
+
         if (raw.rfind("OPTIONS ", 0) == 0) {
             std::string opt =
                 "HTTP/1.1 204 No Content\r\n"
@@ -866,23 +881,19 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                 "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
                 "Connection: close\r\n\r\n";
             (void)send_all(cli, opt);
-            ::close(cli);
-            continue;
+            return;
         }
         if (raw.rfind("GET /health", 0) == 0) {
             send_json(cli, 200, "{\"status\":\"ok\",\"model\":\"loyal-puli-30b\"}");
-            ::close(cli);
-            continue;
+            return;
         }
         if (raw.rfind("GET /v1/models", 0) == 0) {
             send_json(cli, 200, "{\"object\":\"list\",\"data\":[{\"id\":\"loyal-puli-30b\",\"object\":\"model\"}]}");
-            ::close(cli);
-            continue;
+            return;
         }
         if (raw.rfind("POST /v1/chat/completions", 0) != 0 || header_end == std::string::npos) {
             send_json(cli, 404, "{\"error\":\"not found\"}");
-            ::close(cli);
-            continue;
+            return;
         }
 
         std::string body = raw.substr(header_end + 4);
@@ -916,8 +927,7 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
                 "Access-Control-Allow-Origin: *\r\n"
                 "Connection: close\r\n\r\n";
             if (!send_all(cli, hdr)) {
-                ::close(cli);
-                continue;
+                return;
             }
 
             // Multi-channel ATEM streaming state machine:
@@ -1143,7 +1153,18 @@ int run_openai_server(PuliEngine& engine, PuliTokenizer& tok, const std::string&
             std::fprintf(stderr, "puli-780m: tool_parse_miss: %s\n", tool_debug_tail.c_str());
         }
         std::fflush(stderr);
-        ::close(cli);
+    };
+
+    while (true) {
+        int cli = ::accept(srv, nullptr, nullptr);
+        if (cli < 0) continue;
+        if (active_conns.fetch_add(1, std::memory_order_relaxed) >= MAX_CONNS) {
+            active_conns.fetch_sub(1, std::memory_order_relaxed);
+            send_json(cli, 503, "{\"error\":\"too many concurrent connections\"}");
+            ::close(cli);
+            continue;
+        }
+        std::thread(handle_client, cli).detach();
     }
     return 0;
 }

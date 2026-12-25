@@ -181,8 +181,8 @@ void puli_qk_norm_rope_kv_write(
     hipStream_t stream
 );
 
-// GQA 32:2 Attention Decode + Sigmoid Gate multiply (Split-K=4 FlashDecoding + H2O support)
-static constexpr int PULI_ATTN_SPLITS = 4;
+// GQA 32:2 Attention Decode + Sigmoid Gate multiply (Pass 11: 16-Q-Head Split-K=12 FlashDecoding -> 24 blocks = 2/CU!)
+static constexpr int PULI_ATTN_SPLITS = 12;
 
 void puli_gqa_attn_decode_gated(
     const float*  d_q,
@@ -213,6 +213,25 @@ void puli_argmax_f32(
     const float* d_logits,
     int vocab_size,
     int* d_argmax,
+    hipStream_t stream
+);
+
+// Pass 11: GPU Top-K / Top-P Sampling with Puli softcap (eliminates 808 KB D2H + CPU partial_sort!)
+static constexpr int PULI_SAMPLE_BLOCKS = 12;
+static constexpr int PULI_SAMPLE_MAX_K  = 64;
+
+void puli_sample_topk_topp_f32(
+    const float* d_logits,
+    int vocab_size,
+    int top_k,
+    float temperature,
+    float top_p,
+    float out_mult,
+    float softcap,
+    float rand_u,
+    float* d_stage_vals,  // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
+    int*   d_stage_ids,   // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
+    int*   d_out_tok,     // [1]
     hipStream_t stream
 );
 

@@ -1099,7 +1099,7 @@ void puli_qk_norm_rope_kv_write(
 }
 
 // =============================================================================
-// Pass 9: Split-K=4 Wave32 GQA-Grouped FlashDecoding (32 blocks -> 100% of 12 CUs!)
+// Pass 11: 16-Q-Head GQA Split-K=8 FlashDecoding (1 KV read per KV-head = 4x less KV BW!)
 // =============================================================================
 __global__ void k_gqa_attn_decode_splitk(
     const float*  __restrict__ q,
@@ -1116,12 +1116,13 @@ __global__ void k_gqa_attn_decode_splitk(
     __shared__ __half s_k[TILE_T][128];
     __shared__ __half s_v[TILE_T][128];
 
-    const int tid      = threadIdx.x;       // 0..127 (4 warps = 4 Q-heads per block)
-    const int wid      = tid >> 5;          // 0..3
+    const int tid      = threadIdx.x;       // 0..255 (8 warps = 16 Q-heads = 1 full KV-head)
+    const int wid      = tid >> 5;          // 0..7
     const int lane     = tid & 31;          // 0..31 (4 elems/lane -> 128 head_dim)
-    const int qh       = blockIdx.x * 4 + wid;
-    const int split_id = blockIdx.y;        // 0..3
-    const int kvh      = qh >> 4;
+    const int kvh      = blockIdx.x;        // 0..1
+    const int split_id = blockIdx.y;        // 0..PULI_ATTN_SPLITS-1
+    const int qh0      = kvh * 16 + wid * 2;
+    const int qh1      = qh0 + 1;
 
     const int pos = pos_ptr[0];
     int start_t = 0;
@@ -1140,36 +1141,43 @@ __global__ void k_gqa_attn_decode_splitk(
     int my_end          = my_start + tps * TILE_T - 1;
     if (my_end > end_t) my_end = end_t;
 
-    const int ml_idx = (qh * PULI_ATTN_SPLITS + split_id) * 2;
+    const int ml_idx0 = (qh0 * PULI_ATTN_SPLITS + split_id) * 2;
+    const int ml_idx1 = (qh1 * PULI_ATTN_SPLITS + split_id) * 2;
     if (my_start > end_t) {
         if (lane == 0) {
-            split_ml[ml_idx + 0] = -1e30f;
-            split_ml[ml_idx + 1] = 0.0f;
+            split_ml[ml_idx0 + 0] = -1e30f;
+            split_ml[ml_idx0 + 1] = 0.0f;
+            split_ml[ml_idx1 + 0] = -1e30f;
+            split_ml[ml_idx1 + 1] = 0.0f;
         }
         return;
     }
 
     constexpr float ATTN_SCALE_LOG2E = 0.08838834764831845f * 1.4426950408889634f;
-    float4 qv = reinterpret_cast<const float4*>(q + qh * 128)[lane];
-    qv.x *= ATTN_SCALE_LOG2E;
-    qv.y *= ATTN_SCALE_LOG2E;
-    qv.z *= ATTN_SCALE_LOG2E;
-    qv.w *= ATTN_SCALE_LOG2E;
+    float4 qv0 = reinterpret_cast<const float4*>(q + qh0 * 128)[lane];
+    qv0.x *= ATTN_SCALE_LOG2E; qv0.y *= ATTN_SCALE_LOG2E;
+    qv0.z *= ATTN_SCALE_LOG2E; qv0.w *= ATTN_SCALE_LOG2E;
 
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    float4 acc_v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 qv1 = reinterpret_cast<const float4*>(q + qh1 * 128)[lane];
+    qv1.x *= ATTN_SCALE_LOG2E; qv1.y *= ATTN_SCALE_LOG2E;
+    qv1.z *= ATTN_SCALE_LOG2E; qv1.w *= ATTN_SCALE_LOG2E;
 
-    const int ld_t_base = tid >> 4;
-    const int ld_c      = tid & 15;
+    float m_max0 = -1e30f, l_sum0 = 0.0f;
+    float4 acc_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float m_max1 = -1e30f, l_sum1 = 0.0f;
+    float4 acc_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const int ld_t_base = tid >> 4;         // 0..15
+    const int ld_c      = tid & 15;         // 0..15 (16 x uint4 = 128 __half)
 
     for (int t0 = my_start; t0 <= my_end; t0 += TILE_T) {
         int tile_len = my_end - t0 + 1;
         if (tile_len > TILE_T) tile_len = TILE_T;
 
         #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
-            int dt = ld_t_base + pass * 8;
+        for (int pass = 0; pass < 2; ++pass) {
+            int dt = ld_t_base + pass * 16;
             if (dt < tile_len) {
                 int t    = t0 + dt;
                 int slot = (h2o_scores != nullptr) ? t : (t % cache_cap);
@@ -1184,37 +1192,56 @@ __global__ void k_gqa_attn_decode_splitk(
             const __half2* kh2 = reinterpret_cast<const __half2*>(&s_k[dt][lane * 4]);
             float2 k01 = __half22float2(kh2[0]);
             float2 k23 = __half22float2(kh2[1]);
-            float dot = __builtin_fmaf(qv.x, k01.x, __builtin_fmaf(qv.y, k01.y,
-                        __builtin_fmaf(qv.z, k23.x, qv.w * k23.y)));
-            float score = warp_reduce_sum(dot);
 
-            float new_max = fmaxf(m_max, score);
-            float alpha   = exp2f(m_max - new_max);
-            float p       = exp2f(score - new_max);
+            float dot0 = __builtin_fmaf(qv0.x, k01.x, __builtin_fmaf(qv0.y, k01.y,
+                         __builtin_fmaf(qv0.z, k23.x, qv0.w * k23.y)));
+            float dot1 = __builtin_fmaf(qv1.x, k01.x, __builtin_fmaf(qv1.y, k01.y,
+                         __builtin_fmaf(qv1.z, k23.x, qv1.w * k23.y)));
+
+            float score0 = warp_reduce_sum(dot0);
+            float score1 = warp_reduce_sum(dot1);
+
+            float new_max0 = fmaxf(m_max0, score0);
+            float alpha0   = exp2f(m_max0 - new_max0);
+            float p0       = exp2f(score0 - new_max0);
+
+            float new_max1 = fmaxf(m_max1, score1);
+            float alpha1   = exp2f(m_max1 - new_max1);
+            float p1       = exp2f(score1 - new_max1);
 
             const __half2* vh2 = reinterpret_cast<const __half2*>(&s_v[dt][lane * 4]);
             float2 v01 = __half22float2(vh2[0]);
             float2 v23 = __half22float2(vh2[1]);
 
-            l_sum   = __builtin_fmaf(l_sum, alpha, p);
-            acc_v.x = __builtin_fmaf(p, v01.x, acc_v.x * alpha);
-            acc_v.y = __builtin_fmaf(p, v01.y, acc_v.y * alpha);
-            acc_v.z = __builtin_fmaf(p, v23.x, acc_v.z * alpha);
-            acc_v.w = __builtin_fmaf(p, v23.y, acc_v.w * alpha);
-            m_max   = new_max;
+            l_sum0   = __builtin_fmaf(l_sum0, alpha0, p0);
+            acc_v0.x = __builtin_fmaf(p0, v01.x, acc_v0.x * alpha0);
+            acc_v0.y = __builtin_fmaf(p0, v01.y, acc_v0.y * alpha0);
+            acc_v0.z = __builtin_fmaf(p0, v23.x, acc_v0.z * alpha0);
+            acc_v0.w = __builtin_fmaf(p0, v23.y, acc_v0.w * alpha0);
+            m_max0   = new_max0;
 
-            if (h2o_scores != nullptr && qh == 0 && lane == 0) {
+            l_sum1   = __builtin_fmaf(l_sum1, alpha1, p1);
+            acc_v1.x = __builtin_fmaf(p1, v01.x, acc_v1.x * alpha1);
+            acc_v1.y = __builtin_fmaf(p1, v01.y, acc_v1.y * alpha1);
+            acc_v1.z = __builtin_fmaf(p1, v23.x, acc_v1.z * alpha1);
+            acc_v1.w = __builtin_fmaf(p1, v23.y, acc_v1.w * alpha1);
+            m_max1   = new_max1;
+
+            if (h2o_scores != nullptr && qh0 == 0 && lane == 0) {
                 int slot = t0 + dt;
-                h2o_scores[slot] = h2o_scores[slot] * 0.992f + p;
+                h2o_scores[slot] = h2o_scores[slot] * 0.992f + p0;
             }
         }
         __syncthreads();
     }
 
-    reinterpret_cast<float4*>(split_o + (size_t)(qh * PULI_ATTN_SPLITS + split_id) * 128)[lane] = acc_v;
+    reinterpret_cast<float4*>(split_o + (size_t)(qh0 * PULI_ATTN_SPLITS + split_id) * 128)[lane] = acc_v0;
+    reinterpret_cast<float4*>(split_o + (size_t)(qh1 * PULI_ATTN_SPLITS + split_id) * 128)[lane] = acc_v1;
     if (lane == 0) {
-        split_ml[ml_idx + 0] = m_max;
-        split_ml[ml_idx + 1] = l_sum;
+        split_ml[ml_idx0 + 0] = m_max0;
+        split_ml[ml_idx0 + 1] = l_sum0;
+        split_ml[ml_idx1 + 0] = m_max1;
+        split_ml[ml_idx1 + 1] = l_sum1;
     }
 }
 
@@ -1269,13 +1296,197 @@ void puli_gqa_attn_decode_gated(
     float* d_split_o, float* d_split_ml,
     const int* d_pos_ptr, int cache_cap, int sliding_win, hipStream_t stream
 ) {
-    dim3 grid(8, PULI_ATTN_SPLITS);
-    k_gqa_attn_decode_splitk<<<grid, 128, 0, stream>>>(
+    dim3 grid(2, PULI_ATTN_SPLITS);
+    k_gqa_attn_decode_splitk<<<grid, 256, 0, stream>>>(
         d_q, d_k_cache, d_v_cache, d_h2o_scores, d_split_o, d_split_ml,
         d_pos_ptr, cache_cap, sliding_win
     );
     k_gqa_attn_decode_splitk_reduce<<<4, 256, 0, stream>>>(
         d_split_o, d_split_ml, d_gate, d_out
+    );
+}
+
+// =============================================================================
+// Pass 11: 2-Stage GPU Top-K / Top-P Sampler (K <= 64, 4-byte D2H instead of 808 KB!)
+// =============================================================================
+__device__ __forceinline__ void warp_reduce_max_idx(float& v, int& idx) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor(v, off, 32);
+        int   oi = __shfl_xor(idx, off, 32);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+}
+
+__global__ void k_sample_topk_stage1(
+    const float* __restrict__ logits,
+    int vocab,
+    int top_k,
+    float* __restrict__ stage_vals,
+    int*   __restrict__ stage_ids
+) {
+    const int tid = threadIdx.x; // 0..255
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int stride = gridDim.x * 256;
+
+    float bv[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+    int   bi[4] = { 0, 0, 0, 0 };
+    int   min_slot = 0;
+    float min_val  = -1e30f;
+
+    for (int i = blockIdx.x * 256 + tid; i < vocab; i += stride) {
+        float v = logits[i];
+        if (v > min_val) {
+            bv[min_slot] = v;
+            bi[min_slot] = i;
+            min_slot = 0;
+            min_val = bv[0];
+            if (bv[1] < min_val) { min_val = bv[1]; min_slot = 1; }
+            if (bv[2] < min_val) { min_val = bv[2]; min_slot = 2; }
+            if (bv[3] < min_val) { min_val = bv[3]; min_slot = 3; }
+        }
+    }
+
+    __shared__ float s_v[1024];
+    __shared__ int   s_i[1024];
+    __shared__ float s_wv[8];
+    __shared__ int   s_wi[8];
+
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        s_v[tid * 4 + c] = bv[c];
+        s_i[tid * 4 + c] = bi[c];
+    }
+    __syncthreads();
+
+    float* out_v = stage_vals + blockIdx.x * top_k;
+    int*   out_i = stage_ids  + blockIdx.x * top_k;
+
+    for (int pick = 0; pick < top_k; ++pick) {
+        int base = tid * 4;
+        float lv = s_v[base];
+        int   li = base;
+        #pragma unroll
+        for (int c = 1; c < 4; ++c) {
+            float cv = s_v[base + c];
+            if (cv > lv) { lv = cv; li = base + c; }
+        }
+        warp_reduce_max_idx(lv, li);
+        if (lane == 0) { s_wv[wid] = lv; s_wi[wid] = li; }
+        __syncthreads();
+
+        if (tid == 0) {
+            float gv = s_wv[0];
+            int   gi = s_wi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (s_wv[w] > gv) { gv = s_wv[w]; gi = s_wi[w]; }
+            }
+            out_v[pick] = gv;
+            out_i[pick] = s_i[gi];
+            s_v[gi] = -1e30f;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void k_sample_topk_stage2(
+    const float* __restrict__ stage_vals,
+    const int*   __restrict__ stage_ids,
+    int n_cand,
+    int top_k,
+    float temperature,
+    float top_p,
+    float out_mult,
+    float softcap,
+    float rand_u,
+    int* __restrict__ out_tok
+) {
+    const int tid  = threadIdx.x; // 0..255
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_v[PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K];
+    __shared__ int   s_i[PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K];
+    __shared__ float s_wv[8];
+    __shared__ int   s_wi[8];
+    __shared__ float top_v[PULI_SAMPLE_MAX_K];
+    __shared__ int   top_i[PULI_SAMPLE_MAX_K];
+
+    for (int i = tid; i < n_cand; i += 256) {
+        s_v[i] = stage_vals[i];
+        s_i[i] = stage_ids[i];
+    }
+    __syncthreads();
+
+    for (int pick = 0; pick < top_k; ++pick) {
+        float lv = -1e30f;
+        int   li = 0;
+        for (int i = tid; i < n_cand; i += 256) {
+            float cv = s_v[i];
+            if (cv > lv) { lv = cv; li = i; }
+        }
+        warp_reduce_max_idx(lv, li);
+        if (lane == 0) { s_wv[wid] = lv; s_wi[wid] = li; }
+        __syncthreads();
+
+        if (tid == 0) {
+            float gv = s_wv[0];
+            int   gi = s_wi[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (s_wv[w] > gv) { gv = s_wv[w]; gi = s_wi[w]; }
+            }
+            top_v[pick] = gv;
+            top_i[pick] = s_i[gi];
+            s_v[gi] = -1e30f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const float scale_cap = out_mult / softcap;
+        const float inv_temp  = 1.0f / temperature;
+        float max_l = tanhf(top_v[0] * scale_cap) * softcap;
+        float probs[PULI_SAMPLE_MAX_K];
+        float sum = 0.0f;
+        for (int i = 0; i < top_k; ++i) {
+            float sc = tanhf(top_v[i] * scale_cap) * softcap;
+            float p  = expf((sc - max_l) * inv_temp);
+            probs[i] = p;
+            sum += p;
+        }
+        float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        float cum = 0.0f;
+        int   cut = top_k;
+        for (int i = 0; i < top_k; ++i) {
+            probs[i] *= inv_sum;
+            cum += probs[i];
+            if (cum >= top_p) { cut = i + 1; break; }
+        }
+        float r   = rand_u * cum;
+        float acc = 0.0f;
+        int chosen = top_i[0];
+        for (int i = 0; i < cut; ++i) {
+            acc += probs[i];
+            if (r <= acc) { chosen = top_i[i]; break; }
+        }
+        out_tok[0] = chosen;
+    }
+}
+
+void puli_sample_topk_topp_f32(
+    const float* d_logits, int vocab_size, int top_k,
+    float temperature, float top_p, float out_mult, float softcap, float rand_u,
+    float* d_stage_vals, int* d_stage_ids, int* d_out_tok, hipStream_t stream
+) {
+    k_sample_topk_stage1<<<PULI_SAMPLE_BLOCKS, 256, 0, stream>>>(
+        d_logits, vocab_size, top_k, d_stage_vals, d_stage_ids
+    );
+    k_sample_topk_stage2<<<1, 256, 0, stream>>>(
+        d_stage_vals, d_stage_ids, PULI_SAMPLE_BLOCKS * top_k, top_k,
+        temperature, top_p, out_mult, softcap, rand_u, d_out_tok
     );
 }
 

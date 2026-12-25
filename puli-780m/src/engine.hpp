@@ -164,7 +164,6 @@ private:
     // Scratch buffers
     float* d_x_ = nullptr;         // [6656]
     float* d_norm_ = nullptr;      // [6656]
-    float* d_rot_ = nullptr;       // [19968] (for quad4 / int8)
     Q8Blk16* d_q8_ = nullptr;      // [19968/16] (for RDNA3 sudot4 ternary)
     float* d_q_ = nullptr;         // [4096]
     float* d_k_ = nullptr;         // [256]
@@ -175,8 +174,9 @@ private:
     float* d_attn_split_ml_ = nullptr; // [32 * PULI_ATTN_SPLITS * 2]
     float* d_branch_ = nullptr;    // [6656]
     float* d_mgate_ = nullptr;     // [19968]
-    float* d_mup_ = nullptr;       // [19968]
     float* d_logits_ = nullptr;    // [202048]
+    float* d_sample_vals_ = nullptr; // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
+    int*   d_sample_ids_  = nullptr; // [PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K]
 
     int* d_token_ = nullptr;       // [16]
     int* d_pos_ = nullptr;         // [1]

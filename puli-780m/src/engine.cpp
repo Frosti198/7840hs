@@ -178,10 +178,9 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
     HIP_CHECK(hipFree(d_repack_q5));
     HIP_CHECK(hipFree(d_repack_g));
 
-    // 5. Scratch buffers (sized for PULI_MAX_BATCH=16, logits for verify batch=4)
+    // 5. Scratch buffers (sized for PULI_MAX_BATCH=64; d_rot_ & d_mup_ removed in Pass 11 -> -10.22 MiB)
     d_x_      = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::HIDDEN * sizeof(float)));
     d_norm_   = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::HIDDEN * sizeof(float)));
-    d_rot_    = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::INTER  * sizeof(float)));
     d_q8_     = static_cast<Q8Blk16*>(gpu_alloc((size_t)PULI_MAX_BATCH * (PuliConfig::INTER / 16) * sizeof(Q8Blk16)));
     d_q_      = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::Q_DIM  * sizeof(float)));
     d_k_      = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::KV_DIM * sizeof(float)));
@@ -192,8 +191,9 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
     d_attn_split_ml_ = static_cast<float*>(gpu_alloc((size_t)PuliConfig::NUM_HEADS * PULI_ATTN_SPLITS * 2 * sizeof(float)));
     d_branch_ = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::HIDDEN * sizeof(float)));
     d_mgate_  = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::INTER  * sizeof(float)));
-    d_mup_    = static_cast<float*>(gpu_alloc((size_t)PULI_MAX_BATCH * PuliConfig::INTER  * sizeof(float)));
     d_logits_ = static_cast<float*>(gpu_alloc(16ULL * PuliConfig::VOCAB * sizeof(float)));
+    d_sample_vals_ = static_cast<float*>(gpu_alloc((size_t)PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K * sizeof(float)));
+    d_sample_ids_  = static_cast<int*>(gpu_alloc((size_t)PULI_SAMPLE_BLOCKS * PULI_SAMPLE_MAX_K * sizeof(int)));
 
     d_token_  = static_cast<int*>(gpu_alloc((size_t)PULI_MAX_BATCH * sizeof(int)));
     d_pos_    = static_cast<int*>(gpu_alloc(sizeof(int)));
@@ -667,12 +667,27 @@ void PuliEngine::profile_breakdown() {
 }
 
 int PuliEngine::sample_from_logits(const GenerateParams& params, uint64_t& rng) {
-    get_logits(h_logits_);
     // xorshift64*
     rng ^= rng >> 12;
     rng ^= rng << 25;
     rng ^= rng >> 27;
     double u = (double)(rng * 0x2545F4914F6CDD1DULL) / (double)UINT64_MAX;
+
+    // Pass 11: GPU Top-K / Top-P sampling fast path (4-byte D2H instead of 808 KB + CPU partial_sort!)
+    if (params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K) {
+        puli_sample_topk_topp_f32(
+            d_logits_, PuliConfig::VOCAB, params.top_k,
+            params.temperature, params.top_p,
+            PuliConfig::OUT_MULT, PuliConfig::SOFTCAP, (float)u,
+            d_sample_vals_, d_sample_ids_, d_argmax_, stream_
+        );
+        int out_tok = 0;
+        HIP_CHECK(hipMemcpyAsync(&out_tok, d_argmax_, sizeof(int), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        return out_tok;
+    }
+
+    get_logits(h_logits_);
 
     int k = std::min(params.top_k, PuliConfig::VOCAB);
     std::vector<int> idx(PuliConfig::VOCAB);
