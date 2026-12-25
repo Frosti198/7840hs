@@ -38,6 +38,7 @@ DEFAULT REL
 %define SOCK_NONBLOCK   0x800
 %define POLLOUT         4
 
+%define SIGKILL         9
 %define SIGTERM         15
 
 %define MAX_ENV         256
@@ -921,7 +922,7 @@ stop_server:
     mov rbx, 10
 .wloop:
     test rbx, rbx
-    jz .done
+    jz .force_kill
     call scan_proc_llm
     test rax, rax
     jz .done
@@ -931,6 +932,37 @@ stop_server:
     syscall
     dec rbx
     jmp .wloop
+
+.force_kill:
+    ; Escalate to SIGKILL for any verified LLM server still holding VRAM
+    call scan_proc_llm
+    mov rcx, rax
+    test rcx, rcx
+    jz .done
+    xor rbx, rbx
+.k9loop:
+    cmp rbx, rcx
+    jae .wait9_init
+    mov rdi, [match_pids + rbx * 8]
+    mov esi, SIGKILL
+    mov eax, SYS_kill
+    syscall
+    inc rbx
+    jmp .k9loop
+.wait9_init:
+    mov rbx, 5
+.w9loop:
+    test rbx, rbx
+    jz .done
+    call scan_proc_llm
+    test rax, rax
+    jz .done
+    mov eax, SYS_nanosleep
+    lea rdi, [ts_200ms]
+    xor esi, esi
+    syscall
+    dec rbx
+    jmp .w9loop
 .done:
     pop rbx
     ret
@@ -1173,7 +1205,7 @@ start_profile:
     mov rbx, 240
 .wait_loop:
     test rbx, rbx
-    jz .ready
+    jz .fail_notify
     call is_running
     test eax, eax
     jz .fail_notify

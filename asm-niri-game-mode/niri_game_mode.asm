@@ -2366,6 +2366,8 @@ run_watch:
     mov esi, 1
     ; rdx = timeout_ms
     syscall
+    cmp rax, -4                 ; -EINTR: retry poll cleanly
+    je .poll_loop
     test rax, rax
     js .close_retry
     jz .poll_timeout
@@ -2379,6 +2381,8 @@ run_watch:
     mov rdi, r12
     lea rsi, [stream_buf + r13]
     syscall
+    cmp rax, -4                 ; -EINTR: retry cleanly
+    je .poll_loop
     test rax, rax
     jle .close_retry
     add r13, rax
@@ -2457,8 +2461,8 @@ run_watch:
     jmp .poll_loop
 
 .reset_buf:
-    mov qword [stream_len], 0
-    jmp .poll_loop
+    ; Buffer full mid-line: reconnect cleanly for a fresh Niri state snapshot
+    jmp .close_retry
 
 .close_retry:
     mov eax, SYS_close
