@@ -757,28 +757,8 @@ scan_proc_llm:
     ret
 
 ; Returns 1 if server running, 0 if not
+; Never trust raw pid_file (PID reuse after reboot can match niri/other apps!)
 is_running:
-    ; 1. Check server.pid
-    lea rdi, [pid_file]
-    lea rsi, [small_buf]
-    mov rdx, 64
-    call read_file_all
-    test rax, rax
-    jle .scan
-    lea rdi, [small_buf]
-    mov rsi, rax
-    call parse_uint
-    test rax, rax
-    jz .scan
-    mov rdi, rax
-    xor esi, esi            ; signal 0
-    mov eax, SYS_kill
-    syscall
-    test rax, rax
-    jz .yes
-    cmp rax, -1             ; -EPERM means process exists
-    je .yes
-.scan:
     call scan_proc_llm
     test rax, rax
     jnz .yes
@@ -911,27 +891,11 @@ open_url:
     ret
 
 ; ---------------------------------------------------------------------------
-; stop_server
+; stop_server (safe: only kills verified LLM server PIDs via scan_proc_llm!)
 ; ---------------------------------------------------------------------------
 stop_server:
     push rbx
-    ; 1. Read pid file if present
-    lea rdi, [pid_file]
-    lea rsi, [small_buf]
-    mov rdx, 64
-    call read_file_all
-    test rax, rax
-    jle .unlink
-    lea rdi, [small_buf]
-    mov rsi, rax
-    call parse_uint
-    test rax, rax
-    jz .unlink
-    mov rdi, rax
-    mov esi, SIGTERM
-    mov eax, SYS_kill
-    syscall
-.unlink:
+    ; 1. Clean up stale pid/model files (NEVER blindly kill raw PID from file!)
     mov eax, SYS_unlink
     lea rdi, [pid_file]
     syscall
@@ -939,7 +903,7 @@ stop_server:
     lea rdi, [model_file]
     syscall
 
-    ; 2. Kill all matching processes
+    ; 2. Kill all verified LLM server processes (--port 8765 + server binary)
     call scan_proc_llm
     mov rcx, rax
     xor rbx, rbx
