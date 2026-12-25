@@ -12,6 +12,13 @@ struct alignas(8) Q8Blk16 {
     int32_t isum;   // sum of all 16 int8 values (for exact {0,1,2} -> {-1,0,+1} bias correction)
 };
 
+// Pass 10: 128-element int8 quantized activation block for prefill WMMA16 (Hadamard-rotated!)
+// 132 bytes per 128 elements (31% smaller than 8 x Q8Blk16 = 192 B, reuses d_q8_!)
+struct alignas(4) Q8Blk128 {
+    int32_t q[32];  // 8 sub-blocks x 4 int32 (128 signed int8 values)
+    float   d;      // dequant scale (amax / 127.0f)
+};
+
 // 28-byte aligned 5-trit + embedded gain block for 128 weights (-1.22 GiB VRAM!)
 // w[0..3]: 80 trits (sub 0..4), w[4..5]: 40 trits (80..119), w[6]: lo16=8 trits (120..127) | hi16=g16
 struct PuliBlk128 {
@@ -238,6 +245,21 @@ void puli_centered_rmsnorm_res_add_batch_f32(
 
 void puli_mul_fwht512_q8_batch(
     const float* d_x, const __half* d_d, Q8Blk16* d_q8_out, int dim, int B, hipStream_t stream, bool col_major = false
+);
+
+// Pass 10: Fused FWHT-512 -> Q8Blk128[n_blk128][B] col-major for 8-step int32 WMMA prefill!
+void puli_mul_fwht512_q8_128_batch(
+    const float* d_x, const __half* d_d, Q8Blk128* d_q8_out, int dim, int B, hipStream_t stream
+);
+
+void puli_gemm_ternary_wmma128_batch(
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
+    const Q8Blk128* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
+);
+
+void puli_gemm_ternary_wmma128_batch_silu_mul(
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
+    const Q8Blk128* d_x_q8, float* d_gate_inout, int M, int K, int B, hipStream_t stream
 );
 
 void puli_mul_fwht512_f32_batch(

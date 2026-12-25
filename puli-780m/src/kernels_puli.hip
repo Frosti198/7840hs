@@ -5,9 +5,12 @@
 // =============================================================================
 // Constant memory LUTs
 // =============================================================================
-__constant__ uint8_t c_trit_u_lut[243][5]; // unsigned {0, 1, 2} for repack
-__constant__ float   c_exp2_lut[256];
-__constant__ float   c_gain_lut[4];
+__constant__ uint8_t  c_trit_u_lut[243][5]; // unsigned {0, 1, 2} for repack
+__constant__ float    c_exp2_lut[256];
+__constant__ float    c_exp2_lut_div50[256]; // pre-divided by 50 for exact int8 gain {31,43,56,74}/50
+__constant__ float    c_gain_lut[4];
+__constant__ uint32_t c_gain_i8[4];          // {31, 43, 56, 74}
+__constant__ uint32_t c_gain_bias4[4];       // (128 - g) * 0x01010101u
 
 void puli_init_luts() {
     uint8_t h_trit_u[243][5];
@@ -18,15 +21,27 @@ void puli_init_luts() {
             v /= 3;
         }
     }
-    float h_exp2[256];
+    float h_exp2[256], h_exp2_div50[256];
     for (int c = 0; c < 256; ++c) {
-        h_exp2[c] = std::exp2((static_cast<float>(c) - 128.0f) / 24.0f);
+        float e = std::exp2((static_cast<float>(c) - 128.0f) / 24.0f);
+        h_exp2[c]       = e;
+        h_exp2_div50[c] = e * 0.02f;
     }
     float h_gain[4] = {0.62f, 0.86f, 1.12f, 1.48f};
+    uint32_t h_gain_i8[4]    = {31u, 43u, 56u, 74u};
+    uint32_t h_gain_bias4[4] = {
+        (128u - 31u) * 0x01010101u,
+        (128u - 43u) * 0x01010101u,
+        (128u - 56u) * 0x01010101u,
+        (128u - 74u) * 0x01010101u
+    };
 
-    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_trit_u_lut), h_trit_u, sizeof(h_trit_u));
-    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_exp2_lut),   h_exp2,   sizeof(h_exp2));
-    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_gain_lut),   h_gain,   sizeof(h_gain));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_trit_u_lut),     h_trit_u,     sizeof(h_trit_u));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_exp2_lut),       h_exp2,       sizeof(h_exp2));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_exp2_lut_div50), h_exp2_div50, sizeof(h_exp2_div50));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_gain_lut),       h_gain,       sizeof(h_gain));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_gain_i8),        h_gain_i8,    sizeof(h_gain_i8));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(c_gain_bias4),     h_gain_bias4, sizeof(h_gain_bias4));
 }
 
 // =============================================================================
@@ -71,6 +86,11 @@ __device__ __forceinline__ int32_t puli_trit_step_u8x4(uint32_t& vlo, uint32_t& 
     vlo = wlo & 0x00FF00FFu;
     vhi = whi & 0x00FF00FFu;
     return static_cast<int32_t>(__builtin_amdgcn_perm(whi, wlo, 0x07050301u));
+}
+
+// Pass 10: Scale 4 unsigned trits {0,1,2} -> 4 signed int8 {-g, 0, +g} in 2 instructions (0 borrow!)
+__device__ __forceinline__ int32_t puli_scale_trits_i8x4(uint32_t t_u8x4, uint32_t g_i8, uint32_t bias4) {
+    return static_cast<int32_t>((t_u8x4 * g_i8 + bias4) ^ 0x80808080u);
 }
 
 // =============================================================================
@@ -1515,6 +1535,58 @@ void puli_mul_fwht512_q8_batch(
     }
 }
 
+// Pass 10: Fused FWHT-512 -> Q8Blk128[n_blk128][B] col-major (4 warps x 32 lanes = 128 parallel threads!)
+__global__ void k_mul_fwht512_q8_128_batch(
+    const float* __restrict__ x, const __half* __restrict__ d,
+    Q8Blk128* __restrict__ out_q8, int dim, int B
+) {
+    __shared__ float s[512];
+    const int ch   = blockIdx.x;
+    const int b    = blockIdx.y;
+    const int base = ch * 512;
+    const int tid  = threadIdx.x;
+    const float* xb = x + (size_t)b * dim;
+    int idx = base + tid * 2;
+    float v0 = xb[idx]     * __half2float(d[idx]);
+    float v1 = xb[idx + 1] * __half2float(d[idx + 1]);
+    fwht512_fast(v0, v1, s, tid);
+
+    // 4 warps (wid 0..3) quantize the 4 x 128-element blocks in parallel (4 elems/lane!)
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    if (wid < 4) {
+        const float* p = s + wid * 128 + lane * 4;
+        float f0 = p[0], f1 = p[1], f2 = p[2], f3 = p[3];
+        float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        }
+        float scale = amax / 127.0f;
+        float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+        int q0 = max(-127, min(127, __float2int_rn(f0 * inv_s)));
+        int q1 = max(-127, min(127, __float2int_rn(f1 * inv_s)));
+        int q2 = max(-127, min(127, __float2int_rn(f2 * inv_s)));
+        int q3 = max(-127, min(127, __float2int_rn(f3 * inv_s)));
+        uint32_t packed = ((uint32_t)(uint8_t)(int8_t)q0)       |
+                          ((uint32_t)(uint8_t)(int8_t)q1 << 8)  |
+                          ((uint32_t)(uint8_t)(int8_t)q2 << 16) |
+                          ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+
+        Q8Blk128* dst = &out_q8[(size_t)(ch * 4 + wid) * B + b];
+        dst->q[lane] = (int32_t)packed;
+        if (lane == 0) dst->d = scale;
+    }
+}
+
+void puli_mul_fwht512_q8_128_batch(
+    const float* d_x, const __half* d_d, Q8Blk128* d_q8_out, int dim, int B, hipStream_t stream
+) {
+    dim3 grid(dim / 512, B);
+    k_mul_fwht512_q8_128_batch<<<grid, 256, 0, stream>>>(d_x, d_d, d_q8_out, dim, B);
+}
+
 __global__ void k_mul_fwht512_f32_batch(
     const float* __restrict__ x, const __half* __restrict__ d,
     float* __restrict__ out, int dim
@@ -1800,6 +1872,220 @@ static void dispatch_gemm_ternary_batch(
     } else {
         k_gemm_ternary_wmma16<4, FUSED_SILU><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
     }
+}
+
+// =============================================================================
+// Pass 10: Exact int8-Gain 8-Step Hardware int32-Accumulated split-M WMMA16!
+// - Gain {0.62, 0.86, 1.12, 1.48} == {31, 43, 56, 74} / 50 (0.000% error!)
+// - All 8 subs accumulate in hardware int32 wmma_v8i d_acc[NT]
+// - 8x fewer v_cvt_f32_i32 / v_mul_f32 / v_fma_f32 / ds_bpermute, 0 v_sub_nc_u32!
+// =============================================================================
+template <int NT, bool FUSED_SILU>
+__global__ void k_gemm_ternary_wmma128(
+    const PuliBlk128* __restrict__ blk_arr,
+    const uint8_t*    __restrict__ s,
+    const __half*     __restrict__ r,
+    const Q8Blk128*   __restrict__ x_q8, // [n_blk128][B] col-major
+    float*            __restrict__ y,
+    int M, int K, int B
+) {
+    constexpr int NT16 = NT * 16;
+    __shared__ uint4    s_w[8][16][7];    // 14 KiB: 8 warps x 16 rows x 4 PuliBlk128
+    __shared__ uint8_t  s_sc[8][16][4];   // 512 B
+    __shared__ Q8Blk128 s_x[NT16];        // 8.25 KiB for B=64 (31% less LDS!)
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int lane16   = lane & 15;
+    const int hi       = lane >> 4;
+    const int row_base = (blockIdx.x * 8 + wid) * 16;
+    const bool warp_active = (row_base < M);
+
+    const int n_blk128 = K >> 7;
+    const int ld_r     = lane >> 3;
+    const int ld_c     = lane & 7;
+
+    float total[NT][8];
+    #pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) total[nt][i] = 0.0f;
+    }
+    constexpr int total_u32 = NT16 * 33;
+    const int valid_u32     = B * 33;
+
+    for (int t0 = 0; t0 < n_blk128; t0 += 4) {
+        if (warp_active) {
+            #pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                int rl = pass * 4 + ld_r;
+                int rg = row_base + rl;
+                if (rg >= M) rg = M - 1;
+                if (ld_c < 7) {
+                    const uint4* src_v4 = reinterpret_cast<const uint4*>(blk_arr + (size_t)rg * n_blk128 + t0);
+                    s_w[wid][rl][ld_c] = src_v4[ld_c];
+                }
+                if (ld_c < 4) {
+                    s_sc[wid][rl][ld_c] = s[(size_t)rg * n_blk128 + t0 + ld_c];
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+
+        for (int kb = 0; kb < 4; ++kb) {
+            const uint32_t* gx_u32 = reinterpret_cast<const uint32_t*>(x_q8 + (size_t)(t0 + kb) * B);
+            uint32_t*       sx_u32 = reinterpret_cast<uint32_t*>(s_x);
+            for (int idx = tid; idx < total_u32; idx += 256) {
+                sx_u32[idx] = (idx < valid_u32) ? gx_u32[idx] : 0u;
+            }
+            __syncthreads();
+
+            if (warp_active) {
+                const uint32_t* bw = reinterpret_cast<const uint32_t*>(s_w[wid][lane16]) + kb * 7;
+                const uint32_t w6  = bw[6];
+                const uint32_t g16 = w6 >> 16;
+
+                wmma_v8i d_acc[NT];
+                #pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    d_acc[nt] = {0, 0, 0, 0, 0, 0, 0, 0};
+                }
+
+                auto do_sub = [&](int sub, uint32_t t0w, uint32_t t1w, uint32_t t2w, uint32_t t3w) {
+                    uint32_t gidx = (g16 >> (sub * 2)) & 3u;
+                    uint32_t gi   = c_gain_i8[gidx];
+                    uint32_t b4   = c_gain_bias4[gidx];
+                    wmma_v4i a_frag = {
+                        puli_scale_trits_i8x4(t0w, gi, b4),
+                        puli_scale_trits_i8x4(t1w, gi, b4),
+                        puli_scale_trits_i8x4(t2w, gi, b4),
+                        puli_scale_trits_i8x4(t3w, gi, b4)
+                    };
+                    const int q_off = sub * 4;
+                    #pragma unroll
+                    for (int nt = 0; nt < NT; ++nt) {
+                        const int32_t* xq = &s_x[nt * 16 + lane16].q[q_off];
+                        wmma_v4i b_frag = {xq[0], xq[1], xq[2], xq[3]};
+                        d_acc[nt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_frag, true, b_frag, d_acc[nt], false);
+                    }
+                };
+
+                uint32_t vlo[4], vhi[4];
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) puli_split_lanes(bw[g], vlo[g], vhi[g]);
+
+                #pragma nounroll
+                for (int sub = 0; sub < 5; ++sub) {
+                    uint32_t t0w = (uint32_t)puli_trit_step_u8x4(vlo[0], vhi[0]);
+                    uint32_t t1w = (uint32_t)puli_trit_step_u8x4(vlo[1], vhi[1]);
+                    uint32_t t2w = (uint32_t)puli_trit_step_u8x4(vlo[2], vhi[2]);
+                    uint32_t t3w = (uint32_t)puli_trit_step_u8x4(vlo[3], vhi[3]);
+                    do_sub(sub, t0w, t1w, t2w, t3w);
+                }
+
+                puli_split_lanes(bw[4], vlo[0], vhi[0]);
+                puli_split_lanes(bw[5], vlo[1], vhi[1]);
+                #pragma nounroll
+                for (int sub = 5; sub <= 6; ++sub) {
+                    uint32_t t0w = (uint32_t)puli_trit_step_u8x4(vlo[0], vhi[0]);
+                    uint32_t t1w = (uint32_t)puli_trit_step_u8x4(vlo[1], vhi[1]);
+                    uint32_t t2w = (uint32_t)puli_trit_step_u8x4(vlo[0], vhi[0]);
+                    uint32_t t3w = (uint32_t)puli_trit_step_u8x4(vlo[1], vhi[1]);
+                    do_sub(sub, t0w, t1w, t2w, t3w);
+                }
+                {
+                    uint32_t t0w = (uint32_t)puli_trit_step_u8x4(vlo[0], vhi[0]);
+                    uint32_t t1w = (uint32_t)puli_trit_step_u8x4(vlo[1], vhi[1]);
+                    uint32_t v = (w6 & 0x000000FFu) | ((w6 & 0x0000FF00u) << 8);
+                    uint32_t s0 = v * 3u; v = s0 & 0x00FF00FFu;
+                    uint32_t s1 = v * 3u; v = s1 & 0x00FF00FFu;
+                    uint32_t t2w = __builtin_amdgcn_perm(s1, s0, 0x07050301u);
+                    uint32_t s2 = v * 3u; v = s2 & 0x00FF00FFu;
+                    uint32_t s3 = v * 3u;
+                    uint32_t t3w = __builtin_amdgcn_perm(s3, s2, 0x07050301u);
+                    do_sub(7, t0w, t1w, t2w, t3w);
+                }
+
+                // ONLY ONE FP32 scale & accumulate per 128 elements (8x less epilogue!)
+                const float sc_lane = c_exp2_lut_div50[s_sc[wid][lane16][kb]];
+                float sc[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    sc[i] = __shfl(sc_lane, i * 2 + hi, 32);
+                }
+                #pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const float xd = s_x[nt * 16 + lane16].d;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        total[nt][i] = __builtin_fmaf(sc[i] * xd, (float)d_acc[nt][i], total[nt][i]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (warp_active) {
+        float rr[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int row = row_base + i * 2 + hi;
+            rr[i] = (row < M) ? __half2float(r[row]) : 0.0f;
+        }
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            int tok = nt * 16 + lane16;
+            if (tok < B) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int row = row_base + i * 2 + hi;
+                    if (row < M) {
+                        float val = total[nt][i] * rr[i];
+                        size_t idx = (size_t)tok * M + row;
+                        if constexpr (FUSED_SILU) {
+                            float g = y[idx];
+                            y[idx] = (g / (1.0f + expf(-g))) * val;
+                        } else {
+                            y[idx] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool FUSED_SILU>
+static void dispatch_gemm_ternary_wmma128(
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
+    const Q8Blk128* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
+) {
+    int blocks = (M + 127) / 128;
+    if (B <= 16) {
+        k_gemm_ternary_wmma128<1, FUSED_SILU><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    } else if (B <= 32) {
+        k_gemm_ternary_wmma128<2, FUSED_SILU><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    } else if (B <= 48) {
+        k_gemm_ternary_wmma128<3, FUSED_SILU><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    } else {
+        k_gemm_ternary_wmma128<4, FUSED_SILU><<<blocks, 256, 0, stream>>>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B);
+    }
+}
+
+void puli_gemm_ternary_wmma128_batch(
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
+    const Q8Blk128* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
+) {
+    dispatch_gemm_ternary_wmma128<false>(d_blk, d_s, d_r, d_x_q8, d_y, M, K, B, stream);
+}
+
+void puli_gemm_ternary_wmma128_batch_silu_mul(
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
+    const Q8Blk128* d_x_q8, float* d_gate_inout, int M, int K, int B, hipStream_t stream
+) {
+    dispatch_gemm_ternary_wmma128<true>(d_blk, d_s, d_r, d_x_q8, d_gate_inout, M, K, B, stream);
 }
 
 void puli_gemm_ternary_sdot4_batch(
