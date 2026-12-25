@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     bool use_spec = true;
     bool interactive = false;
     bool server_mode = false;
+    bool profile_mode = false;
     std::string host = "127.0.0.1";
     int port = 8081;
     std::string ids_csv;
@@ -71,6 +72,7 @@ int main(int argc, char** argv) {
         else if (a == "--ids" && i + 1 < argc) ids_csv = argv[++i];
         else if (a == "-i" || a == "--interactive") interactive = true;
         else if (a == "--server") server_mode = true;
+        else if (a == "--profile") profile_mode = true;
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") { print_usage(); return 0; }
@@ -91,6 +93,11 @@ int main(int argc, char** argv) {
 
     if (server_mode) {
         return run_openai_server(engine, tok, host, port);
+    }
+
+    if (profile_mode) {
+        engine.profile_breakdown();
+        return 0;
     }
 
     GenerateParams gp;

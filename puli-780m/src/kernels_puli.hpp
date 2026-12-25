@@ -180,9 +180,9 @@ void puli_argmax_f32(
 );
 
 // =============================================================================
-// Pass 4-7: Batched kernels (1 <= B <= 32) for 2-tile WMMA16 Prefill & Verify
+// Pass 4-8: Batched kernels (1 <= B <= 64) for 4-tile WMMA16 Prefill & Verify
 // =============================================================================
-static constexpr int PULI_MAX_BATCH = 32;
+static constexpr int PULI_MAX_BATCH = 64;
 
 void puli_embed_tokens_batch_f32(
     const uint8_t* d_emb_q, const __half* d_emb_s, const __half* d_emb_d,
@@ -207,7 +207,7 @@ void puli_centered_rmsnorm_res_add_batch_f32(
 );
 
 void puli_mul_fwht512_q8_batch(
-    const float* d_x, const __half* d_d, Q8Blk16* d_q8_out, int dim, int B, hipStream_t stream
+    const float* d_x, const __half* d_d, Q8Blk16* d_q8_out, int dim, int B, hipStream_t stream, bool col_major = false
 );
 
 void puli_mul_fwht512_f32_batch(
@@ -218,6 +218,12 @@ void puli_mul_fwht512_f32_batch(
 void puli_gemm_ternary_sdot4_batch(
     const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
     const Q8Blk16* d_x_q8, float* d_y, int M, int K, int B, hipStream_t stream
+);
+
+// Fused Batched Ternary GEMM + SiLU(gate) * up -> writes directly to d_gate_inout
+void puli_gemm_ternary_sdot4_batch_silu_mul(
+    const PuliBlk128* d_blk, const uint8_t* d_s, const __half* d_r,
+    const Q8Blk16* d_x_q8, float* d_gate_inout, int M, int K, int B, hipStream_t stream
 );
 
 void puli_gemm_quad4_sdot4_batch(

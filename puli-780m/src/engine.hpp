@@ -117,6 +117,9 @@ public:
     // Copy last logits to host (for parity testing or sampling)
     void get_logits(std::vector<float>& out_logits);
 
+    // Built-in HIP event micro-profiler (B=1 decode + B=PULI_MAX_BATCH prefill)
+    void profile_breakdown();
+
     int max_ctx() const { return max_ctx_; }
     size_t vram_bytes() const { return total_gpu_bytes_; }
 
