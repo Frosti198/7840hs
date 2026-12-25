@@ -105,7 +105,7 @@ public:
     // If logits_all=false: computes argmax only for last token (returns size 1) if compute_logits=true.
     // If logits_all=true: computes argmax for all B tokens (returns size B).
     // If capture_taps=true: captures target hidden states at layers {1,13,25,37,49} into d_taps_.
-    std::vector<int> forward_batch(const int* token_ids, int B, bool compute_logits, bool logits_all = false, bool capture_taps = false);
+    std::vector<int> forward_batch(const int* token_ids, int B, bool compute_logits, bool logits_all = false, bool capture_taps = false, bool skip_argmax = false);
 
     // Full generation loop; calls on_token(tok_id) for each generated token (return false to stop)
     GenerateStats generate(

@@ -377,7 +377,7 @@ int PuliEngine::forward_token(int token_id, bool compute_logits, bool sync_argma
     return next_tok;
 }
 
-std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool compute_logits, bool logits_all, bool capture_taps) {
+std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool compute_logits, bool logits_all, bool capture_taps, bool skip_argmax) {
     if (B <= 0) return {};
     if (B == 1 && !capture_taps) {
         int r = forward_token(token_ids[0], compute_logits);
@@ -489,6 +489,7 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
         puli_rmsnorm_batch_f32(d_x_, d_final_norm_, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::RMS_EPS, stream_);
         puli_mul_fwht512_q8_batch(d_norm_, head_.d, d_q8_, PuliConfig::HIDDEN, B, stream_);
         puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(head_.q), head_.s, d_q8_, d_logits_, head_.M, head_.K, B, stream_);
+        if (skip_argmax) return {};
         puli_argmax_batch_f32(d_logits_, PuliConfig::VOCAB, B, d_argmax_, stream_);
         std::vector<int> out(B);
         HIP_CHECK(hipMemcpyAsync(out.data(), d_argmax_, (size_t)B * sizeof(int), hipMemcpyDeviceToHost, stream_));
@@ -1033,7 +1034,7 @@ GenerateStats PuliEngine::generate(
                 for (size_t d = 0; d < draft.size(); ++d) batch_ids[1 + d] = draft[d];
 
                 st.spec_drafted += (int)draft.size();
-                auto preds = forward_batch(batch_ids, B, true, true);
+                auto preds = forward_batch(batch_ids, B, true, true, false, params.temperature > 0.0f);
 
                 int accepted = 0;
                 bool stopped = false;
