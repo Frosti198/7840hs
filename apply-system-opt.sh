@@ -36,32 +36,65 @@ for unit in \
     ollama.service \
     bpftune.service \
     NetworkManager-wait-online.service \
-    fstrim.timer
+    fstrim.timer \
+    avahi-daemon.service \
+    avahi-daemon.socket \
+    libvirtd.service \
+    libvirtd.socket \
+    libvirtd-ro.socket \
+    libvirtd-admin.socket
 do
     if systemctl list-unit-files "$unit" &>/dev/null; then
         systemctl disable --now "$unit" || true
     fi
 done
 
-# Keep libvirtd.socket enabled for on-demand VM start, disable persistent daemon
-if systemctl list-unit-files libvirtd.service &>/dev/null; then
-    systemctl disable --now libvirtd.service || true
-fi
-if systemctl list-unit-files libvirtd.socket &>/dev/null; then
-    systemctl enable --now libvirtd.socket || true
-fi
+for unit in lvm2-monitor.service systemd-binfmt.service; do
+    systemctl mask "$unit" 2>/dev/null || true
+done
 
-echo "[2/5] Writing /etc/sysctl.d/99-memory-tuning.conf..."
+echo "[2/5] Writing /etc/sysctl.d/99-memory-tuning.conf & hardware tuning rules..."
 cat > /etc/sysctl.d/99-memory-tuning.conf <<'EOF'
-# Smoother kswapd wakeups under memory pressure
-vm.watermark_scale_factor = 60
+# Smoother kswapd wakeups & lower direct-reclaim stalls on 12 GiB RAM
+vm.watermark_scale_factor = 100
+vm.vfs_cache_pressure = 100
+vm.compaction_proactiveness = 10
 
-# Static network sysctls previously auto-tuned by bpftune (see journalctl -u bpftune)
-net.ipv4.tcp_rmem = 4096 131072 81920000
+# Static network sysctls (16M buffers + low-latency tcp_notsent_lowat)
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
 net.core.netdev_budget = 375
 net.core.netdev_budget_usecs = 2500
+net.ipv4.tcp_notsent_lowat = 131072
 EOF
 sysctl -p /etc/sysctl.d/99-memory-tuning.conf
+
+# YMTC PC300 NVMe ADIOS 1ms low-latency udev rule
+cat > /etc/udev/rules.d/61-nvme-opt.rules <<'EOF'
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="adios", ATTR{queue/rq_affinity}="2", ATTR{queue/iostats}="0", RUN+="/bin/sh -c 'echo 128 > /sys/%p/queue/read_ahead_kb; echo 32 > /sys/%p/queue/iosched/batch_limit_write; echo 1000000 > /sys/%p/queue/iosched/lat_target_read; echo 12 > /sys/%p/queue/iosched/read_priority'"
+EOF
+
+# PCI Runtime PM & auto amdgpu ABM on battery
+cat > /etc/udev/rules.d/80-pci-pm.rules <<'EOF'
+ACTION=="add", SUBSYSTEM=="pci", ATTR{power/control}="auto"
+EOF
+cat > /etc/udev/rules.d/81-amdgpu-abm.rules <<'EOF'
+SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="0", RUN+="/bin/sh -c 'for p in /sys/class/drm/card*/amdgpu/panel_power_savings; do [ -w \"$p\" ] && echo 1 > \"$p\"; done'"
+SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="1", RUN+="/bin/sh -c 'for p in /sys/class/drm/card*/amdgpu/panel_power_savings; do [ -w \"$p\" ] && echo 0 > \"$p\"; done'"
+EOF
+udevadm control --reload-rules
+
+# snd_hda_intel idle powersave & systemd-resolved stale cache retention
+cat > /etc/modprobe.d/99-snd-hda-powersave.conf <<'EOF'
+options snd_hda_intel power_save=10 power_save_controller=Y
+EOF
+mkdir -p /etc/systemd/resolved.conf.d
+cat > /etc/systemd/resolved.conf.d/99-stale-cache.conf <<'EOF'
+[Resolve]
+StaleRetentionSec=1h
+EOF
+systemctl restart systemd-resolved 2>/dev/null || true
 
 echo "[3/5] Installing zero-libc NASM binaries to /usr/local/sbin/..."
 install -Dm755 "${SCRIPT_DIR}/asm-oomd/asm-oomd" /usr/local/sbin/asm-oomd
