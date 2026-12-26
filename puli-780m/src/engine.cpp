@@ -291,10 +291,21 @@ bool PuliEngine::load_drafter(const std::string& draft_dir) {
     return true;
 }
 
+bool PuliEngine::load_eagle(const std::string& eagle_path) {
+    eagle_ = std::make_unique<EagleDrafter>();
+    if (!eagle_->load(eagle_path, stream_)) {
+        eagle_.reset();
+        return false;
+    }
+    total_gpu_bytes_ += eagle_->vram_bytes();
+    return true;
+}
+
 void PuliEngine::reset_kv() {
     pos_ = 0;
     cached_ids_.clear();
     if (drafter_) drafter_->reset_cache();
+    if (eagle_)   eagle_->reset_cache();
     if (h2o_kv_) {
         for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
             if (d_h2o_scores_[i]) {
@@ -583,6 +594,122 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
         HIP_CHECK(hipStreamSynchronize(stream_));
         return {last_tok};
     }
+}
+
+bool PuliEngine::export_teacher_dataset(const std::vector<int>& all_ids, const std::string& out_path, int seq_len) {
+    if (seq_len <= 0 || seq_len > PULI_MAX_BATCH) seq_len = PULI_MAX_BATCH;
+    const size_t n_seqs = all_ids.size() / (size_t)seq_len;
+    if (n_seqs == 0) {
+        std::fprintf(stderr, "export_teacher: need at least %d tokens (got %zu)\n", seq_len, all_ids.size());
+        return false;
+    }
+
+    FILE* f = std::fopen(out_path.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "export_teacher: cannot open %s for writing\n", out_path.c_str());
+        return false;
+    }
+
+    static constexpr int TOPK = 8;
+    struct TeaHdr {
+        char     magic[8];
+        uint32_t hidden_dim;
+        uint32_t topk;
+        uint32_t num_tokens;
+        uint32_t seq_len;
+    } hdr{};
+    std::memcpy(hdr.magic, "PULITEA1", 8);
+    hdr.hidden_dim = PuliConfig::HIDDEN;
+    hdr.topk       = TOPK;
+    hdr.num_tokens = (uint32_t)(n_seqs * (size_t)seq_len);
+    hdr.seq_len    = (uint32_t)seq_len;
+    std::fwrite(&hdr, sizeof(hdr), 1, f);
+
+    std::vector<float>   h_norm((size_t)seq_len * PuliConfig::HIDDEN);
+    std::vector<int32_t> h_tk_ids((size_t)seq_len * TOPK);
+    std::vector<float>   h_tk_vals((size_t)seq_len * TOPK);
+    std::vector<int8_t>  h_i8(PuliConfig::HIDDEN);
+
+    auto f32_to_f16_u16 = [](float v) -> uint16_t {
+        __half h = __float2half(v);
+        uint16_t u;
+        std::memcpy(&u, &h, sizeof(u));
+        return u;
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "puli-780m: exporting %u teacher tokens (%zu seqs x %d) -> %s\n",
+                 hdr.num_tokens, n_seqs, seq_len, out_path.c_str());
+
+    for (size_t s = 0; s < n_seqs; ++s) {
+        // Reset KV every 4 sequences (512 tokens) so teacher captures multi-chunk context!
+        if ((s & 3ULL) == 0 || pos_ + seq_len > max_ctx_) {
+            reset_kv();
+        }
+        const int* ids_ptr = all_ids.data() + s * (size_t)seq_len;
+        (void)forward_batch(ids_ptr, seq_len, false, false, false);
+
+        // Compute final RMSNorm for all seq_len tokens -> d_norm_
+        puli_rmsnorm_batch_f32(d_x_, d_final_norm_, d_norm_, PuliConfig::HIDDEN, seq_len, PuliConfig::RMS_EPS, stream_);
+        HIP_CHECK(hipMemcpyAsync(h_norm.data(), d_norm_, (size_t)seq_len * PuliConfig::HIDDEN * sizeof(float), hipMemcpyDeviceToHost, stream_));
+
+        // Compute lm_head + softcapped top-8 logits in sub-chunks of 16 (d_logits_ holds 16 * VOCAB)
+        for (int off = 0; off < seq_len; off += 16) {
+            int sub = std::min(16, seq_len - off);
+            const float* norm_sub = d_norm_ + (size_t)off * PuliConfig::HIDDEN;
+            puli_mul_fwht512_q8_batch(norm_sub, head_.d, d_q8_, PuliConfig::HIDDEN, sub, stream_);
+            puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(head_.q), head_.s, d_q8_, d_logits_, head_.M, head_.K, sub, stream_);
+            puli_extract_topk_batch_f32(
+                d_logits_, PuliConfig::VOCAB, sub, TOPK,
+                PuliConfig::OUT_MULT, PuliConfig::SOFTCAP,
+                d_sample_vals_, d_sample_ids_,
+                d_spec_vals_, d_spec_ids_, stream_
+            );
+            HIP_CHECK(hipMemcpyAsync(h_tk_vals.data() + (size_t)off * TOPK, d_spec_vals_, (size_t)sub * TOPK * sizeof(float), hipMemcpyDeviceToHost, stream_));
+            HIP_CHECK(hipMemcpyAsync(h_tk_ids.data()  + (size_t)off * TOPK, d_spec_ids_,  (size_t)sub * TOPK * sizeof(int),   hipMemcpyDeviceToHost, stream_));
+            HIP_CHECK(hipStreamSynchronize(stream_));
+        }
+
+        // Write fixed-size 6,712-byte records
+        for (int t = 0; t < seq_len; ++t) {
+            const float* hp = h_norm.data() + (size_t)t * PuliConfig::HIDDEN;
+            float amax = 0.0f;
+            for (int c = 0; c < PuliConfig::HIDDEN; ++c) {
+                float a = std::fabs(hp[c]);
+                if (a > amax) amax = a;
+            }
+            float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+            float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            for (int c = 0; c < PuliConfig::HIDDEN; ++c) {
+                int q = (int)std::lrint(hp[c] * inv_s);
+                if (q < -127) q = -127; else if (q > 127) q = 127;
+                h_i8[c] = (int8_t)q;
+            }
+
+            int32_t tid_i32 = (int32_t)ids_ptr[t];
+            uint16_t tk_f16[TOPK];
+            for (int k = 0; k < TOPK; ++k) tk_f16[k] = f32_to_f16_u16(h_tk_vals[(size_t)t * TOPK + k]);
+            uint16_t sc_f16 = f32_to_f16_u16(scale);
+            uint16_t pad = 0;
+
+            std::fwrite(&tid_i32, sizeof(int32_t), 1, f);
+            std::fwrite(h_tk_ids.data() + (size_t)t * TOPK, sizeof(int32_t), TOPK, f);
+            std::fwrite(tk_f16, sizeof(uint16_t), TOPK, f);
+            std::fwrite(&sc_f16, sizeof(uint16_t), 1, f);
+            std::fwrite(&pad, sizeof(uint16_t), 1, f);
+            std::fwrite(h_i8.data(), sizeof(int8_t), PuliConfig::HIDDEN, f);
+        }
+
+        if ((s + 1) % 25 == 0 || s + 1 == n_seqs) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            size_t done_tok = (s + 1) * (size_t)seq_len;
+            std::fprintf(stderr, "  exported %zu / %u tok (%.1f tok/s, %.1fs)\n",
+                         done_tok, hdr.num_tokens, (double)done_tok / std::max(0.01, sec), sec);
+        }
+    }
+
+    std::fclose(f);
+    return true;
 }
 
 void PuliEngine::get_logits(std::vector<float>& out_logits) {
@@ -1316,6 +1443,9 @@ GenerateStats PuliEngine::generate(
     bool need_first_emit = true;
     std::vector<int> recent_gen;
     recent_gen.reserve((size_t)params.max_tokens);
+    const float* last_norm_ptr = d_norm_;
+    const bool use_eagle = (eagle_ && eagle_->is_loaded() && params.speculative);
+    if (use_eagle) eagle_->reset_cache();
 
     while (step < params.max_tokens) {
         if (need_first_emit) {
@@ -1376,12 +1506,13 @@ GenerateStats PuliEngine::generate(
             }
         }
 
-        // Path B: Pass 16/18 Zero-VRAM O(1) Suffix-Hash + Adaptive Draft + ATEM Framing
+        // Path B: Pass 16-20 Speculative Decode (PuliMiniEagle ~3ms OR Zero-VRAM O(1) LZ77 + ATEM!)
         const bool has_penalty = (params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f);
         const bool can_spec_sample = (params.temperature <= 0.0f) || (!has_penalty && params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K);
         if (!use_dflash && params.speculative && can_spec_sample && (params.max_tokens - step) >= 2) {
-            int max_d = std::min(cur_max_d, params.max_tokens - step - 1);
-            auto draft = find_ngram_draft(max_d);
+            int max_d = std::min(use_eagle ? std::min(params.draft_len, 8) : cur_max_d, params.max_tokens - step - 1);
+            int saved_eagle_pos = use_eagle ? eagle_->pos() : 0;
+            auto draft = use_eagle ? eagle_->propose(last_norm_ptr, tok, max_d) : find_ngram_draft(max_d);
             if (!draft.empty()) {
                 int saved_pos = pos_;
                 int batch_ids[16];
@@ -1516,8 +1647,11 @@ GenerateStats PuliEngine::generate(
                         }
                     }
                 }
-                // Update adaptive draft_len controller
-                if (accepted >= (int)draft.size() - 1 && (int)draft.size() >= 4) {
+                // Update adaptive draft_len controller & Eagle state
+                if (use_eagle) {
+                    eagle_->rewind(saved_eagle_pos + 1 + accepted);
+                    last_norm_ptr = d_norm_ + (size_t)accepted * PuliConfig::HIDDEN;
+                } else if (accepted >= (int)draft.size() - 1 && (int)draft.size() >= 4) {
                     cur_max_d = std::min(15, cur_max_d + 3);
                 } else if (accepted == 0) {
                     cur_max_d = std::max(4, cur_max_d - 2);
@@ -1541,6 +1675,7 @@ GenerateStats PuliEngine::generate(
         } else {
             tok = forward_token(in_tok, true, true);
         }
+        last_norm_ptr = d_norm_;
         if (!h2o_kv_ && !use_dflash) cached_ids_.push_back(in_tok);
         if (tok == 200001 || tok == 200008) break;
         push_hist(tok);

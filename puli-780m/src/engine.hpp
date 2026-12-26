@@ -10,6 +10,7 @@
 
 #include "kernels_puli.hpp"
 #include "dflash2.hpp"
+#include "eagle_drafter.hpp"
 
 struct PuliConfig {
     static constexpr int HIDDEN      = 6656;
@@ -98,7 +99,11 @@ public:
 
     bool load(const std::string& model_dir, int max_ctx = 8192, bool use_graph = true, bool h2o_kv = false, int h2o_slots = 512, bool int8_kv = false);
     bool load_drafter(const std::string& draft_dir);
+    bool load_eagle(const std::string& eagle_path);
     void reset_kv();
+
+    // Pass 20: Offline teacher-tap exporter (PULITEA1 format for Colab Free T4 PuliMiniEagle training!)
+    bool export_teacher_dataset(const std::vector<int>& all_ids, const std::string& out_path, int seq_len = 128);
 
     // Run single token forward pass at current pos_, advances pos_, returns argmax token id (or -1 if !sync_argmax)
     int forward_token(int token_id, bool compute_logits = true, bool sync_argmax = true);
@@ -224,6 +229,7 @@ private:
     int* d_argmax_ = nullptr;      // [16]
     float* d_taps_ = nullptr;      // [16, 33280] for DFlash-2 (allocated only when drafter loaded)
     std::unique_ptr<DFlash2Drafter> drafter_;
+    std::unique_ptr<EagleDrafter>   eagle_;
     std::vector<int> cached_ids_;  // Tokens currently valid in FP16 KV cache [0 .. pos_-1]
     std::vector<float> h_logits_;
 };
