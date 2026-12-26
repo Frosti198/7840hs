@@ -76,7 +76,8 @@ struct GenerateParams {
     float repetition_penalty = 1.0f;  // Pass 18: divide (>0) / multiply (<0) logits of seen tokens
     uint64_t seed = 42;
     bool speculative = true;   // O(1) LZ77 suffix lookup or DFlash-2 speculative decoding
-    int draft_len = 3;         // DFlash-2 draft tokens per step (1..15)
+    int draft_len = 2;         // Draft tokens per step (1..15)
+    float eagle_thresh = 2.0f; // Pass 21: min softcapped top1-top2 margin to emit PuliEagleV2 draft (0=always)
 };
 
 struct GenerateStats {
@@ -102,8 +103,9 @@ public:
     bool load_eagle(const std::string& eagle_path);
     void reset_kv();
 
-    // Pass 20: Offline teacher-tap exporter (PULITEA1 format for Colab Free T4 PuliMiniEagle training!)
+    // Pass 20-21: Offline teacher-tap & frozen vocab slice exporter (PULITEA1 + PULIVOC2 for Colab Free T4!)
     bool export_teacher_dataset(const std::vector<int>& all_ids, const std::string& out_path, int seq_len = 128);
+    bool export_eagle_vocab(const std::string& shortlist_ids_path, const std::string& out_vocab_path);
 
     // Run single token forward pass at current pos_, advances pos_, returns argmax token id (or -1 if !sync_argmax)
     int forward_token(int token_id, bool compute_logits = true, bool sync_argmax = true);
@@ -140,6 +142,7 @@ private:
     void* gpu_upload(const void* src, size_t nbytes);
     void* gpu_upload_async(const void* src, size_t nbytes);
     void emit_step_kernels(bool compute_logits, hipStream_t stream);
+    void emit_verify_b2_kernels(hipStream_t stream);
     void build_graphs();
     int sample_from_logits(const GenerateParams& params, uint64_t& rng_state, const std::vector<int>* recent_gen = nullptr);
     void save_prefix_slot();
@@ -184,6 +187,8 @@ private:
     hipGraphExec_t exec_decode_ = nullptr;
     hipGraph_t graph_prefill_ = nullptr;
     hipGraphExec_t exec_prefill_ = nullptr;
+    hipGraph_t graph_verify_b2_ = nullptr;
+    hipGraphExec_t exec_verify_b2_ = nullptr;
 
     // Embeddings & head
     uint8_t* d_emb_q_ = nullptr;

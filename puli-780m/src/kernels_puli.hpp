@@ -171,6 +171,17 @@ void puli_gemv_quad4_sdot4(
     hipStream_t stream
 );
 
+// Pass 21: Indexed-row Quad4 GEMV directly over Puli's frozen lm_head (0 extra weight VRAM!)
+void puli_gemv_quad4_sdot4_indexed(
+    const uint8_t* d_q,          // [V_full, K/2]  U8 (Puli head_.q)
+    const __half*  d_s,          // [V_full, K/64] F16 (Puli head_.s)
+    const int32_t* d_row_ids,    // [M_short]      row indices into V_full
+    const Q8Blk16* d_x_q8,       // [K/16]         quantized rotated activations
+    float*         d_y,          // [M_short]      F32
+    int M_short, int K,
+    hipStream_t stream
+);
+
 // Int8 GEMV via RDNA 3 sudot4 (protected v_proj layers)
 void puli_gemv_int8_sdot4(
     const int8_t*  d_q,          // [M, K]    I8
@@ -292,7 +303,8 @@ void puli_qk_norm_rope_kv_write_batch_i8(
     int8_t* d_k_cache, int8_t* d_v_cache,
     __half* d_k_scale, __half* d_v_scale,
     int pos_base, int B, int cache_cap, int use_rope,
-    float qk_scale, float rms_eps, hipStream_t stream
+    float qk_scale, float rms_eps, hipStream_t stream,
+    const int* d_pos_ptr = nullptr
 );
 
 void puli_gqa_attn_causal_batch_gated_i8(
@@ -300,7 +312,8 @@ void puli_gqa_attn_causal_batch_gated_i8(
     const int8_t* d_k_cache, const int8_t* d_v_cache,
     const __half* d_k_scale, const __half* d_v_scale,
     const float*  d_gate, float* d_out,
-    int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream
+    int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream,
+    const int* d_pos_ptr = nullptr
 );
 
 // =============================================================================
@@ -384,13 +397,15 @@ void puli_qk_norm_rope_kv_write_batch(
     float* d_q, float* d_k, const float* d_v,
     __half* d_k_cache, __half* d_v_cache, float* d_h2o_scores,
     int pos_base, int B, int cache_cap, int use_rope,
-    float qk_scale, float rms_eps, hipStream_t stream
+    float qk_scale, float rms_eps, hipStream_t stream,
+    const int* d_pos_ptr = nullptr
 );
 
 void puli_gqa_attn_causal_batch_gated(
     const float* d_q, const __half* d_k_cache, const __half* d_v_cache,
     float* d_h2o_scores, const float* d_gate, float* d_out,
-    int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream
+    int pos_base, int B, int cache_cap, int sliding_win, hipStream_t stream,
+    const int* d_pos_ptr = nullptr
 );
 
 void puli_argmax_batch_f32(

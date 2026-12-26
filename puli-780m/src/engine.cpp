@@ -25,8 +25,10 @@ PuliEngine::~PuliEngine() {
     }
     if (exec_decode_)  (void)hipGraphExecDestroy(exec_decode_);
     if (graph_decode_) (void)hipGraphDestroy(graph_decode_);
-    if (exec_prefill_) (void)hipGraphExecDestroy(exec_prefill_);
-    if (graph_prefill_)(void)hipGraphDestroy(graph_prefill_);
+    if (exec_prefill_)   (void)hipGraphExecDestroy(exec_prefill_);
+    if (graph_prefill_)  (void)hipGraphDestroy(graph_prefill_);
+    if (exec_verify_b2_) (void)hipGraphExecDestroy(exec_verify_b2_);
+    if (graph_verify_b2_)(void)hipGraphDestroy(graph_verify_b2_);
     if (stream_)       (void)hipStreamDestroy(stream_);
     for (auto& sl : gpu_slabs_) {
         if (sl.base) (void)hipFree(sl.base);
@@ -399,10 +401,76 @@ void PuliEngine::emit_step_kernels(bool compute_logits, hipStream_t stream) {
     }
 }
 
+void PuliEngine::emit_verify_b2_kernels(hipStream_t stream) {
+    constexpr int B = 2;
+    puli_embed_tokens_batch_f32(d_emb_q_, d_emb_s_, d_emb_d_, d_token_, B, d_x_, PuliConfig::RMS_EPS, stream);
+    puli_centered_rmsnorm_batch_f32(d_x_, layers_[0].input_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::RMS_EPS, stream);
+
+    auto run_tern_b2 = [&](const float* in_x, const TernaryMat& mat, float* out_y, bool fused_silu) {
+        puli_mul_fwht512_q8_batch(in_x, mat.d, d_q8_, mat.K, B, stream, true);
+        if (fused_silu) puli_gemm_ternary_sdot4_batch_silu_mul(mat.blk, mat.s, mat.r, d_q8_, out_y, mat.M, mat.K, B, stream);
+        else            puli_gemm_ternary_sdot4_batch(mat.blk, mat.s, mat.r, d_q8_, out_y, mat.M, mat.K, B, stream);
+    };
+
+    for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+        const auto& L = layers_[i];
+        bool sliding = PuliConfig::is_sliding(i);
+        int swin = sliding ? PuliConfig::SLIDING_WIN : 0;
+
+        run_tern_b2(d_norm_, L.q_proj,    d_q_,     false);
+        run_tern_b2(d_norm_, L.attn_gate, d_agate_, false);
+
+        puli_mul_fwht512_q8_batch(d_norm_, L.k_proj.d, d_q8_, PuliConfig::HIDDEN, B, stream, false);
+        puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(L.k_proj.q), L.k_proj.s, d_q8_, d_k_, L.k_proj.M, L.k_proj.K, B, stream);
+
+        puli_mul_fwht512_q8_batch(d_norm_, L.v_proj.d, d_q8_, PuliConfig::HIDDEN, B, stream, false);
+        if (L.v_proj.is_int8) puli_gemm_int8_sdot4_batch(static_cast<const int8_t*>(L.v_proj.q), L.v_proj.s, d_q8_, d_v_, L.v_proj.M, L.v_proj.K, B, stream);
+        else                  puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(L.v_proj.q), L.v_proj.s, d_q8_, d_v_, L.v_proj.M, L.v_proj.K, B, stream);
+
+        if (int8_kv_) {
+            puli_qk_norm_rope_kv_write_batch_i8(
+                d_q_, d_k_, d_v_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i],
+                0, B, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream, d_pos_
+            );
+            puli_gqa_attn_causal_batch_gated_i8(
+                d_q_, d_k_cache_i8_[i], d_v_cache_i8_[i], d_k_scale_[i], d_v_scale_[i],
+                d_agate_, d_attn_, 0, B, cache_cap_[i], swin, stream, d_pos_
+            );
+        } else {
+            puli_qk_norm_rope_kv_write_batch(
+                d_q_, d_k_, d_v_, d_k_cache_[i], d_v_cache_[i], nullptr,
+                0, B, cache_cap_[i], sliding ? 1 : 0, PuliConfig::QK_SCALE, PuliConfig::RMS_EPS, stream, d_pos_
+            );
+            puli_gqa_attn_causal_batch_gated(
+                d_q_, d_k_cache_[i], d_v_cache_[i], nullptr,
+                d_agate_, d_attn_, 0, B, cache_cap_[i], swin, stream, d_pos_
+            );
+        }
+
+        run_tern_b2(d_attn_, L.o_proj, d_branch_, false);
+        puli_res_add_and_next_rmsnorm_batch_f32(d_x_, d_branch_, L.post_attn_norm, L.pre_ffn_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, PuliConfig::RMS_EPS, stream);
+
+        run_tern_b2(d_norm_, L.mlp_gate, d_mgate_, false);
+        run_tern_b2(d_norm_, L.mlp_up,   d_mgate_, true);
+        run_tern_b2(d_mgate_, L.mlp_down, d_branch_, false);
+
+        if (i + 1 < PuliConfig::NUM_LAYERS) {
+            puli_res_add_and_next_rmsnorm_batch_f32(d_x_, d_branch_, L.post_ffn_norm, layers_[i + 1].input_norm, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, PuliConfig::RMS_EPS, stream);
+        } else {
+            puli_centered_rmsnorm_res_add_batch_f32(d_x_, d_branch_, L.post_ffn_norm, PuliConfig::HIDDEN, B, PuliConfig::POST_EPS, stream);
+        }
+    }
+
+    puli_rmsnorm_batch_f32(d_x_, d_final_norm_, d_norm_, PuliConfig::HIDDEN, B, PuliConfig::RMS_EPS, stream);
+    puli_mul_fwht512_q8_batch(d_norm_, head_.d, d_q8_, PuliConfig::HIDDEN, B, stream, false);
+    puli_gemm_quad4_sdot4_batch(static_cast<const uint8_t*>(head_.q), head_.s, d_q8_, d_logits_, head_.M, head_.K, B, stream);
+    puli_argmax_batch_f32(d_logits_, PuliConfig::VOCAB, B, d_argmax_, stream);
+}
+
 void PuliEngine::build_graphs() {
-    int zero = 0;
-    HIP_CHECK(hipMemcpy(d_token_, &zero, sizeof(int), hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(d_pos_,   &zero, sizeof(int), hipMemcpyHostToDevice));
+    int zero[2] = {0, 0};
+    HIP_CHECK(hipMemcpy(d_token_, zero, 2 * sizeof(int), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_pos_,   zero, sizeof(int), hipMemcpyHostToDevice));
 
     // Capture full decode graph (with lm_head + argmax)
     HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal));
@@ -415,6 +483,14 @@ void PuliEngine::build_graphs() {
     emit_step_kernels(false, stream_);
     HIP_CHECK(hipStreamEndCapture(stream_, &graph_prefill_));
     HIP_CHECK(hipGraphInstantiate(&exec_prefill_, graph_prefill_, nullptr, nullptr, 0));
+
+    // Pass 21: Capture static B=2 speculative verify graph (eliminates ~600 kernel launch overheads!)
+    if (!h2o_kv_) {
+        HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal));
+        emit_verify_b2_kernels(stream_);
+        HIP_CHECK(hipStreamEndCapture(stream_, &graph_verify_b2_));
+        HIP_CHECK(hipGraphInstantiate(&exec_verify_b2_, graph_verify_b2_, nullptr, nullptr, 0));
+    }
 }
 
 int PuliEngine::forward_token(int token_id, bool compute_logits, bool sync_argmax) {
@@ -455,9 +531,20 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
     int pos_base = pos_;
     HIP_CHECK(hipMemcpyAsync(d_token_, token_ids, (size_t)B * sizeof(int), hipMemcpyHostToDevice, stream_));
 
+    // Pass 21: Static HIP Graph fast path for B=2 speculative verify (0 launch overhead!)
+    if (B == 2 && use_graph_ && exec_verify_b2_ && compute_logits && logits_all && !capture_taps && !skip_argmax && !h2o_kv_) {
+        HIP_CHECK(hipMemcpyAsync(d_pos_, &pos_base, sizeof(int), hipMemcpyHostToDevice, stream_));
+        HIP_CHECK(hipGraphLaunch(exec_verify_b2_, stream_));
+        pos_ += 2;
+        std::vector<int> out(2);
+        HIP_CHECK(hipMemcpyAsync(out.data(), d_argmax_, 2 * sizeof(int), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        return out;
+    }
+
     puli_embed_tokens_batch_f32(d_emb_q_, d_emb_s_, d_emb_d_, d_token_, B, d_x_, PuliConfig::RMS_EPS, stream_);
 
-    const bool use_wmma128 = (B >= 2);
+    const bool use_wmma128 = (B >= 5);
     Q8Blk128* d_q8_128 = reinterpret_cast<Q8Blk128*>(d_q8_);
     auto run_ternary_batch = [&](const float* in_x, const TernaryMat& mat, float* out_y, bool fused_silu) {
         if (use_wmma128) {
@@ -465,7 +552,7 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
             if (fused_silu) puli_gemm_ternary_wmma128_batch_silu_mul(mat.blk, mat.s, mat.r, d_q8_128, out_y, mat.M, mat.K, B, stream_);
             else            puli_gemm_ternary_wmma128_batch(mat.blk, mat.s, mat.r, d_q8_128, out_y, mat.M, mat.K, B, stream_);
         } else {
-            puli_mul_fwht512_q8_batch(in_x, mat.d, d_q8_, mat.K, B, stream_, false);
+            puli_mul_fwht512_q8_batch(in_x, mat.d, d_q8_, mat.K, B, stream_, (B >= 2 && B <= 4));
             if (fused_silu) puli_gemm_ternary_sdot4_batch_silu_mul(mat.blk, mat.s, mat.r, d_q8_, out_y, mat.M, mat.K, B, stream_);
             else            puli_gemm_ternary_sdot4_batch(mat.blk, mat.s, mat.r, d_q8_, out_y, mat.M, mat.K, B, stream_);
         }
@@ -712,6 +799,114 @@ bool PuliEngine::export_teacher_dataset(const std::vector<int>& all_ids, const s
     return true;
 }
 
+bool PuliEngine::export_eagle_vocab(const std::string& shortlist_ids_path, const std::string& out_vocab_path) {
+    FILE* fi = std::fopen(shortlist_ids_path.c_str(), "rb");
+    if (!fi) {
+        std::fprintf(stderr, "export_eagle_vocab: cannot open %s\n", shortlist_ids_path.c_str());
+        return false;
+    }
+    std::fseek(fi, 0, SEEK_END);
+    long fsz = std::ftell(fi);
+    std::fseek(fi, 0, SEEK_SET);
+    if (fsz <= 0 || (fsz % (long)sizeof(int32_t)) != 0) {
+        std::fprintf(stderr, "export_eagle_vocab: invalid shortlist file size %ld\n", fsz);
+        std::fclose(fi);
+        return false;
+    }
+    const uint32_t V = (uint32_t)(fsz / (long)sizeof(int32_t));
+    std::vector<int32_t> short_ids(V);
+    if (std::fread(short_ids.data(), sizeof(int32_t), V, fi) != V) {
+        std::fclose(fi);
+        return false;
+    }
+    std::fclose(fi);
+
+    FILE* fo = std::fopen(out_vocab_path.c_str(), "wb");
+    if (!fo) {
+        std::fprintf(stderr, "export_eagle_vocab: cannot open %s for writing\n", out_vocab_path.c_str());
+        return false;
+    }
+
+    struct VocHdr {
+        char     magic[8];
+        uint32_t hidden_dim;
+        uint32_t short_vocab;
+        uint32_t full_vocab;
+    } hdr{};
+    std::memcpy(hdr.magic, "PULIVOC2", 8);
+    hdr.hidden_dim  = PuliConfig::HIDDEN;
+    hdr.short_vocab = V;
+    hdr.full_vocab  = PuliConfig::VOCAB;
+    std::fwrite(&hdr, sizeof(hdr), 1, fo);
+    std::fwrite(short_ids.data(), sizeof(int32_t), V, fo);
+
+    // 1. Dump head_.d [6656] FP16
+    std::vector<uint16_t> h_head_d(PuliConfig::HIDDEN);
+    HIP_CHECK(hipMemcpy(h_head_d.data(), head_.d, PuliConfig::HIDDEN * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    std::fwrite(h_head_d.data(), sizeof(uint16_t), PuliConfig::HIDDEN, fo);
+
+    // 2. Compute exact GPU puli_embed_tokens_batch_f32 for all V shortlist tokens -> INT8 + FP16 scale
+    auto f32_to_f16_u16 = [](float v) -> uint16_t {
+        __half h = __float2half(v);
+        uint16_t u;
+        std::memcpy(&u, &h, sizeof(u));
+        return u;
+    };
+    std::vector<float>    h_emb_f32((size_t)PULI_MAX_BATCH * PuliConfig::HIDDEN);
+    std::vector<int8_t>   emb_i8((size_t)V * PuliConfig::HIDDEN);
+    std::vector<uint16_t> emb_sc(V);
+    for (uint32_t off = 0; off < V; off += (uint32_t)PULI_MAX_BATCH) {
+        int sub = (int)std::min((uint32_t)PULI_MAX_BATCH, V - off);
+        HIP_CHECK(hipMemcpyAsync(d_token_, short_ids.data() + off, (size_t)sub * sizeof(int), hipMemcpyHostToDevice, stream_));
+        puli_embed_tokens_batch_f32(d_emb_q_, d_emb_s_, d_emb_d_, d_token_, sub, d_x_, PuliConfig::RMS_EPS, stream_);
+        HIP_CHECK(hipMemcpyAsync(h_emb_f32.data(), d_x_, (size_t)sub * PuliConfig::HIDDEN * sizeof(float), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        for (int b = 0; b < sub; ++b) {
+            const float* src = h_emb_f32.data() + (size_t)b * PuliConfig::HIDDEN;
+            float amax = 0.0f;
+            for (int c = 0; c < PuliConfig::HIDDEN; ++c) {
+                float a = std::fabs(src[c]);
+                if (a > amax) amax = a;
+            }
+            float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+            float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            emb_sc[off + b] = f32_to_f16_u16(scale);
+            int8_t* dst = emb_i8.data() + (size_t)(off + b) * PuliConfig::HIDDEN;
+            for (int c = 0; c < PuliConfig::HIDDEN; ++c) {
+                int q = (int)std::lrint(src[c] * inv_s);
+                if (q < -127) q = -127; else if (q > 127) q = 127;
+                dst[c] = (int8_t)q;
+            }
+        }
+    }
+    std::fwrite(emb_i8.data(), sizeof(int8_t), emb_i8.size(), fo);
+    std::fwrite(emb_sc.data(), sizeof(uint16_t), emb_sc.size(), fo);
+
+    // 3. Copy exact raw Quad4 rows of head_.q [V, 3328] and head_.s [V, 104] from GPU
+    constexpr size_t HQ_ROW = PuliConfig::HIDDEN / 2;   // 3328 bytes
+    constexpr size_t HS_ROW = PuliConfig::HIDDEN / 64;  // 104 uint16
+    std::vector<uint8_t>  all_hq((size_t)PuliConfig::VOCAB * HQ_ROW);
+    std::vector<uint16_t> all_hs((size_t)PuliConfig::VOCAB * HS_ROW);
+    HIP_CHECK(hipMemcpy(all_hq.data(), head_.q, all_hq.size(), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(all_hs.data(), head_.s, all_hs.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+
+    std::vector<uint8_t>  sub_hq((size_t)V * HQ_ROW);
+    std::vector<uint16_t> sub_hs((size_t)V * HS_ROW);
+    for (uint32_t i = 0; i < V; ++i) {
+        int tid = short_ids[i];
+        if (tid < 0 || tid >= PuliConfig::VOCAB) tid = 0;
+        std::memcpy(sub_hq.data() + (size_t)i * HQ_ROW, all_hq.data() + (size_t)tid * HQ_ROW, HQ_ROW);
+        std::memcpy(sub_hs.data() + (size_t)i * HS_ROW, all_hs.data() + (size_t)tid * HS_ROW, HS_ROW * sizeof(uint16_t));
+    }
+    std::fwrite(sub_hq.data(), 1, sub_hq.size(), fo);
+    std::fwrite(sub_hs.data(), sizeof(uint16_t), sub_hs.size(), fo);
+    std::fclose(fo);
+
+    std::fprintf(stderr, "puli-780m: exported PULIVOC2 frozen embed+lm_head slice (%u tokens) -> %s\n",
+                 V, out_vocab_path.c_str());
+    return true;
+}
+
 void PuliEngine::get_logits(std::vector<float>& out_logits) {
     out_logits.resize(PuliConfig::VOCAB);
     HIP_CHECK(hipMemcpy(out_logits.data(), d_logits_, PuliConfig::VOCAB * sizeof(float), hipMemcpyDeviceToHost));
@@ -900,6 +1095,26 @@ void PuliEngine::profile_breakdown() {
         t_silu, 100.0 * t_silu / tot,
         t_qk,   100.0 * t_qk   / tot,
         t_emb,  100.0 * t_emb  / tot);
+
+    // Pass 21: End-to-end unsynced VERIFY sweep (B=1 graph vs B=2,3,4 sdot4_2row vs B=5,8 WMMA128<1>)
+    {
+        pos_ = 128; (void)forward_token(1, true, true); // warmup
+        pos_ = 128;
+        auto t1_0 = std::chrono::steady_clock::now();
+        (void)forward_token(1, true, true);
+        double b1_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1_0).count();
+        std::fprintf(stderr, "=== VERIFY SWEEP: B= 1 (HIP Graph) = %6.2f ms (%6.2f ms/tok) ===\n", b1_ms, b1_ms);
+        for (int vb : {2, 3, 4, 5, 8}) {
+            std::vector<int> vtoks(vb, 1);
+            pos_ = 128; (void)forward_batch(vtoks.data(), vb, true, true, false); // warmup
+            pos_ = 128;
+            auto tv0 = std::chrono::steady_clock::now();
+            (void)forward_batch(vtoks.data(), vb, true, true, false);
+            double vms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            std::fprintf(stderr, "=== VERIFY SWEEP: B=%2d (%s) = %6.2f ms (%6.2f ms/tok, %.2fx B=1) ===\n",
+                         vb, (vb <= 4 ? "sdot4_2r" : "WMMA128 "), vms, vms / vb, vms / b1_ms);
+        }
+    }
 }
 
 int PuliEngine::sample_from_logits(const GenerateParams& params, uint64_t& rng, const std::vector<int>* recent_gen) {
@@ -1341,6 +1556,10 @@ GenerateStats PuliEngine::generate(
     }
     st.cached_tokens = (int)keep;
 
+    const bool use_eagle = (eagle_ && eagle_->is_loaded() && params.speculative);
+    if (use_eagle) eagle_->reset_cache();
+    const float* last_norm_ptr = d_norm_;
+
     auto tp0 = std::chrono::steady_clock::now();
     int tok = -1;
     size_t idx = keep;
@@ -1355,7 +1574,28 @@ GenerateStats PuliEngine::generate(
         if (use_dflash) {
             drafter_->ingest_context(d_taps_, chunk);
         }
-        if (is_last && !res.empty()) tok = res[0];
+        if (is_last && !res.empty()) {
+            tok = res[0];
+            // Pass 21: Ingest up to 64 prompt tokens into PuliEagleV2 KV cache (~5 ms once!)
+            if (use_eagle && chunk >= 2) {
+                int n_tail = std::min(chunk, 65);
+                int start  = chunk - n_tail;
+                puli_rmsnorm_batch_f32(
+                    d_x_ + (size_t)start * PuliConfig::HIDDEN,
+                    d_final_norm_, d_norm_, PuliConfig::HIDDEN, n_tail, PuliConfig::RMS_EPS, stream_
+                );
+                for (int t = 0; t < n_tail - 1; ++t) {
+                    eagle_->ingest_step(
+                        d_norm_ + (size_t)t * PuliConfig::HIDDEN,
+                        prompt_ids[idx + (size_t)start + (size_t)t + 1],
+                        d_emb_q_, d_emb_s_, d_emb_d_
+                    );
+                }
+                last_norm_ptr = d_norm_ + (size_t)(n_tail - 1) * PuliConfig::HIDDEN;
+            } else {
+                last_norm_ptr = d_norm_;
+            }
+        }
         idx += chunk;
     }
     auto tp1 = std::chrono::steady_clock::now();
@@ -1443,9 +1683,6 @@ GenerateStats PuliEngine::generate(
     bool need_first_emit = true;
     std::vector<int> recent_gen;
     recent_gen.reserve((size_t)params.max_tokens);
-    const float* last_norm_ptr = d_norm_;
-    const bool use_eagle = (eagle_ && eagle_->is_loaded() && params.speculative);
-    if (use_eagle) eagle_->reset_cache();
 
     while (step < params.max_tokens) {
         if (need_first_emit) {
@@ -1510,9 +1747,28 @@ GenerateStats PuliEngine::generate(
         const bool has_penalty = (params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f);
         const bool can_spec_sample = (params.temperature <= 0.0f) || (!has_penalty && params.top_k >= 1 && params.top_k <= PULI_SAMPLE_MAX_K);
         if (!use_dflash && params.speculative && can_spec_sample && (params.max_tokens - step) >= 2) {
-            int max_d = std::min(use_eagle ? std::min(params.draft_len, 8) : cur_max_d, params.max_tokens - step - 1);
+            int rem = params.max_tokens - step - 1;
             int saved_eagle_pos = use_eagle ? eagle_->pos() : 0;
-            auto draft = use_eagle ? eagle_->propose(last_norm_ptr, tok, max_d) : find_ngram_draft(max_d);
+            // Pass 21: Hybrid LZ77/ATEM + PuliEagleV2! Always prefer 0-ms exact LZ77/ATEM hits first!
+            std::vector<int> draft;
+            bool drafted_by_eagle = false;
+            if (use_eagle) {
+                draft = find_ngram_draft(std::min(3, rem));
+                if (!draft.empty()) {
+                    // Sync current (last_norm_ptr, tok) into Eagle KV before forward_batch overwrites d_norm_!
+                    eagle_->ingest_step(last_norm_ptr, tok, d_emb_q_, d_emb_s_, d_emb_d_);
+                } else {
+                    int max_d = std::min(std::min(params.draft_len, 8), rem);
+                    draft = eagle_->propose(last_norm_ptr, tok, max_d,
+                                            d_emb_q_, d_emb_s_, d_emb_d_,
+                                            static_cast<const uint8_t*>(head_.q), head_.s, head_.d,
+                                            params.eagle_thresh);
+                    drafted_by_eagle = true;
+                }
+            } else {
+                int max_d = std::min(cur_max_d, rem);
+                draft = find_ngram_draft(max_d);
+            }
             if (!draft.empty()) {
                 int saved_pos = pos_;
                 int batch_ids[16];
@@ -1647,9 +1903,26 @@ GenerateStats PuliEngine::generate(
                         }
                     }
                 }
-                // Update adaptive draft_len controller & Eagle state
+                // Update adaptive draft_len controller & zero-gap Eagle KV cache
                 if (use_eagle) {
-                    eagle_->rewind(saved_eagle_pos + 1 + accepted);
+                    if (drafted_by_eagle) {
+                        eagle_->rewind(saved_eagle_pos + 1 + accepted);
+                        // If all draft tokens were accepted, ingest the final accepted token so Eagle KV has 0 gaps!
+                        if (accepted == (int)draft.size() && accepted > 0) {
+                            eagle_->ingest_step(
+                                d_norm_ + (size_t)(accepted - 1) * PuliConfig::HIDDEN,
+                                draft[accepted - 1], d_emb_q_, d_emb_s_, d_emb_d_
+                            );
+                        }
+                    } else {
+                        // LZ77/ATEM step: ingest all accepted draft tokens into Eagle KV (0 gaps!)
+                        for (int c = 0; c < accepted; ++c) {
+                            eagle_->ingest_step(
+                                d_norm_ + (size_t)c * PuliConfig::HIDDEN,
+                                draft[c], d_emb_q_, d_emb_s_, d_emb_d_
+                            );
+                        }
+                    }
                     last_norm_ptr = d_norm_ + (size_t)accepted * PuliConfig::HIDDEN;
                 } else if (accepted >= (int)draft.size() - 1 && (int)draft.size() >= 4) {
                     cur_max_d = std::min(15, cur_max_d + 3);

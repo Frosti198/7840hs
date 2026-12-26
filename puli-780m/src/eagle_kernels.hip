@@ -42,23 +42,6 @@ void eagle_rmsnorm_fp16w_f32(
     k_eagle_rmsnorm_fp16w<<<1, 256, 0, stream>>>(d_in, d_w, d_out, dim, eps);
 }
 
-__global__ void k_eagle_concat_h_emb(
-    const float* __restrict__ h, const __half* __restrict__ emb_table,
-    int short_tok, float* __restrict__ out_2d, int dim
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < dim) {
-        out_2d[i]       = h[i];
-        out_2d[dim + i] = __half2float(emb_table[(size_t)short_tok * dim + i]);
-    }
-}
-
-void eagle_concat_h_emb_f32(
-    const float* d_h, const __half* d_emb_table, int short_tok, float* d_out_2d, int dim, hipStream_t stream
-) {
-    k_eagle_concat_h_emb<<<(dim + 255) / 256, 256, 0, stream>>>(d_h, d_emb_table, short_tok, d_out_2d, dim);
-}
-
 // 10 blocks (8 Q heads + 2 K heads): per-head RMSNorm + interleaved RoPE (matches apply_rope in Python!) + KV write
 __global__ void k_eagle_qk_norm_rope_kv_write(
     float* __restrict__ q, float* __restrict__ k, const float* __restrict__ v,
@@ -186,4 +169,73 @@ __global__ void k_eagle_res_add(float* __restrict__ x, const float* __restrict__
 
 void eagle_res_add_f32(float* d_x, const float* d_add, int n, hipStream_t stream) {
     k_eagle_res_add<<<(n + 255) / 256, 256, 0, stream>>>(d_x, d_add, n);
+}
+
+__device__ __forceinline__ void top2_merge(float& v1, int& i1, float& v2, float ov1, int oi1, float ov2) {
+    if (ov1 > v1) {
+        v2 = fmaxf(v1, ov2);
+        v1 = ov1;
+        i1 = oi1;
+    } else if (ov1 > v2) {
+        v2 = ov1;
+    }
+}
+
+__global__ void k_eagle_top2_stage1(
+    const float* __restrict__ logits, int n,
+    float* __restrict__ out_v1, int* __restrict__ out_i1, float* __restrict__ out_v2
+) {
+    const int tid    = threadIdx.x;
+    const int lane   = tid & 31;
+    const int wid    = tid >> 5;
+    const int stride = gridDim.x * 256;
+
+    float v1 = -1e30f, v2 = -1e30f;
+    int   i1 = 0;
+    for (int i = blockIdx.x * 256 + tid; i < n; i += stride) {
+        float v = logits[i];
+        if (v > v1) { v2 = v1; v1 = v; i1 = i; }
+        else if (v > v2) { v2 = v; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov1 = __shfl_xor(v1, off, 32);
+        int   oi1 = __shfl_xor(i1, off, 32);
+        float ov2 = __shfl_xor(v2, off, 32);
+        top2_merge(v1, i1, v2, ov1, oi1, ov2);
+    }
+    __shared__ float s1[8], s2[8];
+    __shared__ int   si[8];
+    if (lane == 0) { s1[wid] = v1; si[wid] = i1; s2[wid] = v2; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv1 = s1[0], gv2 = s2[0];
+        int   gi1 = si[0];
+        for (int w = 1; w < 8; ++w) top2_merge(gv1, gi1, gv2, s1[w], si[w], s2[w]);
+        out_v1[blockIdx.x] = gv1;
+        out_i1[blockIdx.x] = gi1;
+        out_v2[blockIdx.x] = gv2;
+    }
+}
+
+__global__ void k_eagle_top2_stage2(
+    const float* __restrict__ in_v1, const int* __restrict__ in_i1, const float* __restrict__ in_v2,
+    int n_blocks, float out_mult, float softcap, int* __restrict__ out_id, float* __restrict__ out_margin
+) {
+    if (threadIdx.x != 0) return;
+    float gv1 = in_v1[0], gv2 = in_v2[0];
+    int   gi1 = in_i1[0];
+    for (int b = 1; b < n_blocks; ++b) top2_merge(gv1, gi1, gv2, in_v1[b], in_i1[b], in_v2[b]);
+    float sc1 = tanhf(gv1 * (out_mult / softcap)) * softcap;
+    float sc2 = tanhf(gv2 * (out_mult / softcap)) * softcap;
+    out_id[0]     = gi1;
+    out_margin[0] = sc1 - sc2;
+}
+
+void eagle_argmax_margin_f32(
+    const float* d_logits, int n, float out_mult, float softcap,
+    float* d_s1, int* d_i1, float* d_s2,
+    int* d_out_id, float* d_out_margin, hipStream_t stream
+) {
+    k_eagle_top2_stage1<<<PULI_SAMPLE_BLOCKS, 256, 0, stream>>>(d_logits, n, d_s1, d_i1, d_s2);
+    k_eagle_top2_stage2<<<1, 32, 0, stream>>>(d_s1, d_i1, d_s2, PULI_SAMPLE_BLOCKS, out_mult, softcap, d_out_id, d_out_margin);
 }

@@ -14,9 +14,11 @@ static void print_usage() {
         "Usage: puli-780m [options] [prompt]\n"
         "  --model-dir DIR     Model directory (default: /home/erolox/models/Loyal-Puli-1.5-30B)\n"
         "  --draft DIR         DFlash-2 draft model directory (enables neural speculative decode)\n"
-        "  --eagle FILE        PuliMiniEagle Q4 drafter binary (~92 MiB GPU, ~3 ms/draft)\n"
+        "  --eagle FILE        PuliEagleV2 Q4 drafter binary (~19 MiB GPU, ~1.5 ms/draft)\n"
+        "  --eagle-thresh F    Min softcapped top1-top2 margin to draft (default: 1.5, 0=always)\n"
         "  --draft-len N       Draft tokens per verify step 1..15 (default: 4)\n"
-        "  --export-teacher IN OUT  Export PULITEA1 teacher dataset for Colab Free T4\n"
+        "  --export-teacher IN OUT    Export PULITEA1 teacher dataset for Colab Free T4\n"
+        "  --export-eagle-vocab IN OUT  Export PULIVOC2 frozen embed+lm_head shortlist slice\n"
         "  --max-export-tokens N    Max tokens to export (default: 102400)\n"
         "  --max-tokens N      Max generated tokens (default: 256)\n"
         "  --ctx N             Max global KV context for fp16 mode (default: 8192)\n"
@@ -40,8 +42,10 @@ int main(int argc, char** argv) {
     std::string draft_dir;
     std::string eagle_path;
     std::string export_in, export_out;
+    std::string vocab_in, vocab_out;
     int max_export_tokens = 102400;
-    int draft_len = 4;
+    int draft_len = 2;
+    float eagle_thresh = 2.0f;
     int max_tokens = 256;
     int max_ctx = 8192;
     bool h2o_kv = false;
@@ -65,7 +69,9 @@ int main(int argc, char** argv) {
         if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft" && i + 1 < argc) draft_dir = argv[++i];
         else if (a == "--eagle" && i + 1 < argc) eagle_path = argv[++i];
+        else if (a == "--eagle-thresh" && i + 1 < argc) eagle_thresh = std::strtof(argv[++i], nullptr);
         else if (a == "--export-teacher" && i + 2 < argc) { export_in = argv[++i]; export_out = argv[++i]; }
+        else if (a == "--export-eagle-vocab" && i + 2 < argc) { vocab_in = argv[++i]; vocab_out = argv[++i]; }
         else if (a == "--max-export-tokens" && i + 1 < argc) max_export_tokens = std::atoi(argv[++i]);
         else if (a == "--draft-len" && i + 1 < argc) draft_len = std::atoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
@@ -106,6 +112,10 @@ int main(int argc, char** argv) {
         if (!engine.load_eagle(eagle_path)) return 1;
     }
 
+    if (!vocab_in.empty() && !vocab_out.empty()) {
+        return engine.export_eagle_vocab(vocab_in, vocab_out) ? 0 : 1;
+    }
+
     if (!export_in.empty() && !export_out.empty()) {
         std::ifstream ifs(export_in, std::ios::binary);
         if (!ifs) {
@@ -133,6 +143,7 @@ int main(int argc, char** argv) {
     gp.temperature = temp;
     gp.speculative = use_spec;
     gp.draft_len = draft_len;
+    gp.eagle_thresh = eagle_thresh;
     const std::string sep = " to=user<|message|>";
 
     auto run_once = [&](const std::vector<int>& input_ids) {
