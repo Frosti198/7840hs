@@ -940,8 +940,8 @@ __global__ void k_gemv_ternary_sdot4(
             const Q8Blk16* xb = x_q8 + (b128 << 3);
             float d0, d1;
             puli_dot_blk128_x2(s_b0[lane], s_b1[lane], xb, d0, d1);
-            total0 = __builtin_fmaf(d0, c_exp2_lut[s_0[b128]], total0);
-            total1 = __builtin_fmaf(d1, c_exp2_lut[s_1[b128]], total1);
+            total0 = __builtin_fmaf(d0, fast_exp2f(__builtin_fmaf((float)s_0[b128], 1.0f / 24.0f, -128.0f / 24.0f)), total0);
+            total1 = __builtin_fmaf(d1, fast_exp2f(__builtin_fmaf((float)s_1[b128], 1.0f / 24.0f, -128.0f / 24.0f)), total1);
         }
 
         if (next_cnt > 0) {
@@ -2753,7 +2753,7 @@ __global__ void k_gemm_ternary_wmma128(
                 }
 
                 // ONLY ONE FP32 scale & accumulate per 128 elements (8x less epilogue!)
-                const float sc_lane = c_exp2_lut_div50[s_sc[wid][lane16][kb]];
+                const float sc_lane = fast_exp2f(__builtin_fmaf((float)s_sc[wid][lane16][kb], 1.0f / 24.0f, -128.0f / 24.0f)) * 0.02f;
                 float sc[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -2968,7 +2968,7 @@ __global__ void k_gemm_ternary_wmma128_4x2(
                     d_acc[3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_frag, true, bf3, d_acc[3], false);
                 }
 
-                const float sc_lane = c_exp2_lut_div50[s_sc[m_wid][lane16][kb]];
+                const float sc_lane = fast_exp2f(__builtin_fmaf((float)s_sc[m_wid][lane16][kb], 1.0f / 24.0f, -128.0f / 24.0f)) * 0.02f;
                 float sc[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) sc[i] = __shfl(sc_lane, i * 2 + hi, 32);
