@@ -58,7 +58,8 @@ cat > /etc/sysctl.d/99-memory-tuning.conf <<'EOF'
 # Smoother kswapd wakeups & lower direct-reclaim stalls on 12 GiB RAM
 vm.watermark_scale_factor = 100
 vm.vfs_cache_pressure = 100
-vm.compaction_proactiveness = 10
+vm.compaction_proactiveness = 20
+vm.swappiness = 80
 
 # Static network sysctls (16M buffers + low-latency tcp_notsent_lowat)
 net.ipv4.tcp_rmem = 4096 131072 16777216
@@ -82,6 +83,10 @@ EOF
 cat > /etc/udev/rules.d/81-amdgpu-abm.rules <<'EOF'
 SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="0", RUN+="/bin/sh -c 'for p in /sys/class/drm/card*/amdgpu/panel_power_savings; do [ -w \"$p\" ] && echo 1 > \"$p\"; done'"
 SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ATTR{online}=="1", RUN+="/bin/sh -c 'for p in /sys/class/drm/card*/amdgpu/panel_power_savings; do [ -w \"$p\" ] && echo 0 > \"$p\"; done'"
+EOF
+# Override /usr/lib/udev/rules.d/30-zram.rules (keeps vm.swappiness=80 instead of resetting to 150)
+cat > /etc/udev/rules.d/99-zram-swappiness.rules <<'EOF'
+ACTION=="change", KERNEL=="zram0", ATTR{initstate}=="1", SYSCTL{vm.swappiness}="80"
 EOF
 udevadm control --reload-rules
 

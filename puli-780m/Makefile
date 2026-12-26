@@ -1,6 +1,7 @@
 HIPCC    := /opt/rocm/bin/hipcc
 ARCH     := gfx1103
 CXXFLAGS := --offload-arch=$(ARCH) -O3 -std=c++20 -march=znver4 -Wall -Wextra -Wno-unused-parameter -Isrc
+HIPFLAGS := $(CXXFLAGS) -fno-math-errno -ffp-contract=fast -funsafe-math-optimizations -fgpu-flush-denormals-to-zero -fgpu-approx-transcendentals
 LDFLAGS  := --offload-arch=$(ARCH) -O3 -lpthread
 
 TARGET   := puli-780m
@@ -28,7 +29,7 @@ $(BUILD)/%.o: src/%.cpp $(HDRS) | $(BUILD)
 	$(HIPCC) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: src/%.hip $(HDRS) | $(BUILD)
-	$(HIPCC) $(CXXFLAGS) -x hip -c $< -o $@
+	$(HIPCC) $(HIPFLAGS) -x hip -c $< -o $@
 
 $(TARGET): $(OBJS)
 	$(HIPCC) $(LDFLAGS) $^ -o $@

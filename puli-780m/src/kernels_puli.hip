@@ -76,8 +76,8 @@ __device__ __forceinline__ int32_t rdna3_sudot4(int32_t a_u8x4, int32_t b_i8x4, 
 }
 
 __device__ __forceinline__ void puli_split_lanes(uint32_t packed, uint32_t& vlo, uint32_t& vhi) {
-    vlo = (packed & 0x000000FFu) | ((packed & 0x0000FF00u) << 8);
-    vhi = ((packed >> 16) & 0x000000FFu) | ((packed >> 8) & 0x00FF0000u);
+    vlo = __builtin_amdgcn_perm(0u, packed, 0x0C010C00u);
+    vhi = __builtin_amdgcn_perm(0u, packed, 0x0C030C02u);
 }
 
 __device__ __forceinline__ int32_t puli_trit_step_u8x4(uint32_t& vlo, uint32_t& vhi) {
@@ -88,9 +88,13 @@ __device__ __forceinline__ int32_t puli_trit_step_u8x4(uint32_t& vlo, uint32_t& 
     return static_cast<int32_t>(__builtin_amdgcn_perm(whi, wlo, 0x07050301u));
 }
 
-// Pass 10: Scale 4 unsigned trits {0,1,2} -> 4 signed int8 {-g, 0, +g} in 2 instructions (0 borrow!)
-__device__ __forceinline__ int32_t puli_scale_trits_i8x4(uint32_t t_u8x4, uint32_t g_i8, uint32_t bias4) {
-    return static_cast<int32_t>((t_u8x4 * g_i8 + bias4) ^ 0x80808080u);
+// Pass 22: 1-cycle v_perm_b32 LUT scaling {0,1,2} -> {-g, 0, +g} (kills quarter-rate v_mad_u64_u32!)
+__device__ __forceinline__ uint32_t puli_gain_lut(uint32_t gidx) {
+    return __builtin_amdgcn_perm(0x4A382B1Fu, 0xB6C8D5E1u, 0x0C040C00u + gidx * 0x00010001u);
+}
+
+__device__ __forceinline__ int32_t puli_scale_trits_perm(uint32_t t_u8x4, uint32_t lut) {
+    return static_cast<int32_t>(__builtin_amdgcn_perm(0u, lut, t_u8x4));
 }
 
 // =============================================================================
@@ -878,6 +882,7 @@ __device__ __forceinline__ void puli_dot_blk128_x2(
 // Pass 15: Double-Buffered RDNA 3 sudot4 Ternary GEMV (hides DRAM latency behind dot loop!)
 // =============================================================================
 template <bool FUSED_SILU>
+__launch_bounds__(256, 2)
 __global__ void k_gemv_ternary_sdot4(
     const PuliBlk128* __restrict__ blk_arr,
     const uint8_t*    __restrict__ s,
@@ -2468,6 +2473,7 @@ typedef int32_t wmma_v8i __attribute__((ext_vector_type(8)));
 // Pass 21: 2-Row/Warp Zero-Barrier Double-Buffered Col-Major Ternary Verify GEMM (B_CONST = 2..4)
 // Exact extension of Pass 15/19 81ms k_gemv_ternary_sdot4: 2 rows/warp halves x_q8 L2 traffic!
 template <int B_CONST, bool FUSED_SILU>
+__launch_bounds__(256, 2)
 __global__ void k_gemm_ternary_sdot4_fixed(
     const PuliBlk128* __restrict__ blk_arr,
     const uint8_t*    __restrict__ s,
@@ -3006,6 +3012,7 @@ static void dispatch_gemm_ternary_batch(
 // - 8x fewer v_cvt_f32_i32 / v_mul_f32 / v_fma_f32 / ds_bpermute, 0 v_sub_nc_u32!
 // =============================================================================
 template <int NT, bool FUSED_SILU>
+__launch_bounds__(256, 2)
 __global__ void k_gemm_ternary_wmma128(
     const PuliBlk128* __restrict__ blk_arr,
     const uint8_t*    __restrict__ s,
@@ -3079,13 +3086,12 @@ __global__ void k_gemm_ternary_wmma128(
 
                 auto do_sub = [&](int sub, uint32_t t0w, uint32_t t1w, uint32_t t2w, uint32_t t3w) {
                     uint32_t gidx = (g16 >> (sub * 2)) & 3u;
-                    uint32_t gi   = (0x4A382B1Fu >> (gidx * 8u)) & 0xFFu;
-                    uint32_t b4   = (0x80u - gi) * 0x01010101u;
+                    uint32_t lut  = puli_gain_lut(gidx);
                     wmma_v4i a_frag = {
-                        puli_scale_trits_i8x4(t0w, gi, b4),
-                        puli_scale_trits_i8x4(t1w, gi, b4),
-                        puli_scale_trits_i8x4(t2w, gi, b4),
-                        puli_scale_trits_i8x4(t3w, gi, b4)
+                        puli_scale_trits_perm(t0w, lut),
+                        puli_scale_trits_perm(t1w, lut),
+                        puli_scale_trits_perm(t2w, lut),
+                        puli_scale_trits_perm(t3w, lut)
                     };
                     const int q_off = sub * 4;
                     #pragma unroll
@@ -3189,6 +3195,7 @@ __global__ void k_gemm_ternary_wmma128(
 // - Shared trit unpack across n_wid=0 (sub 0..4) & n_wid=1 (sub 5..7) -> 2x fewer VALU ops!
 // =============================================================================
 template <bool FUSED_SILU>
+__launch_bounds__(256, 2)
 __global__ void k_gemm_ternary_wmma128_4x2(
     const PuliBlk128* __restrict__ blk_arr,
     const uint8_t*    __restrict__ s,
@@ -3275,13 +3282,12 @@ __global__ void k_gemm_ternary_wmma128_4x2(
 
                 auto store_a = [&](int sub, uint32_t t0w, uint32_t t1w, uint32_t t2w, uint32_t t3w) {
                     uint32_t gidx = (g16 >> (sub * 2)) & 3u;
-                    uint32_t gi   = (0x4A382B1Fu >> (gidx * 8u)) & 0xFFu;
-                    uint32_t b4   = (0x80u - gi) * 0x01010101u;
+                    uint32_t lut  = puli_gain_lut(gidx);
                     s_a[m_wid][sub][lane16] = {
-                        puli_scale_trits_i8x4(t0w, gi, b4),
-                        puli_scale_trits_i8x4(t1w, gi, b4),
-                        puli_scale_trits_i8x4(t2w, gi, b4),
-                        puli_scale_trits_i8x4(t3w, gi, b4)
+                        puli_scale_trits_perm(t0w, lut),
+                        puli_scale_trits_perm(t1w, lut),
+                        puli_scale_trits_perm(t2w, lut),
+                        puli_scale_trits_perm(t3w, lut)
                     };
                 };
 
@@ -3471,13 +3477,12 @@ __global__ void k_gemm_ternary_wmma128_verify(
 
                 auto do_sub = [&](int sidx, uint32_t t0w, uint32_t t1w, uint32_t t2w, uint32_t t3w) {
                     uint32_t gidx = (g16 >> (sidx * 2)) & 3u;
-                    uint32_t gi   = (0x4A382B1Fu >> (gidx * 8u)) & 0xFFu;
-                    uint32_t b4   = (0x80u - gi) * 0x01010101u;
+                    uint32_t lut  = puli_gain_lut(gidx);
                     wmma_v4i a_frag = {
-                        puli_scale_trits_i8x4(t0w, gi, b4),
-                        puli_scale_trits_i8x4(t1w, gi, b4),
-                        puli_scale_trits_i8x4(t2w, gi, b4),
-                        puli_scale_trits_i8x4(t3w, gi, b4)
+                        puli_scale_trits_perm(t0w, lut),
+                        puli_scale_trits_perm(t1w, lut),
+                        puli_scale_trits_perm(t2w, lut),
+                        puli_scale_trits_perm(t3w, lut)
                     };
                     uint4 xv = s_xq[sidx][lane16];
                     wmma_v4i b_frag = {(int32_t)xv.x, (int32_t)xv.y, (int32_t)xv.z, (int32_t)xv.w};

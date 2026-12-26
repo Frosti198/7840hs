@@ -207,12 +207,11 @@ bool PuliEngine::load(const std::string& model_dir, int max_ctx, bool use_graph,
         HIP_CHECK(hipStreamSynchronize(stream_));
         cur_lst = std::move(next_lst);
 
-        // Allocate KV cache:
-        // - fp16 mode: linear max_ctx_ for ALL 52 layers (416 MiB @ 8192 ctx) so KV prefix caching
-        //   can rewind to any common prefix without ring-buffer overwrite in sliding layers!
-        // - h2o mode: O(1) fixed h2o_slots
+        // Pass 22: Hybrid Sliding@4096 (2048 window + 2048 prefix-rewind headroom) : Global@max_ctx_
+        // Cuts 32K INT8 KV from 845 MiB -> 304 MiB (-541 MiB VRAM!) while keeping 2048-tok exact rewind.
         if (PuliConfig::is_sliding(i)) {
-            cache_cap_[i] = h2o_kv_ ? std::min(PuliConfig::SLIDING_WIN, h2o_slots_) : max_ctx_;
+            cache_cap_[i] = h2o_kv_ ? std::min(PuliConfig::SLIDING_WIN, h2o_slots_)
+                                    : std::min(max_ctx_, PuliConfig::SLIDING_WIN * 2);
             d_h2o_scores_[i] = nullptr;
         } else {
             cache_cap_[i] = h2o_kv_ ? h2o_slots_ : max_ctx_;
@@ -531,11 +530,12 @@ std::vector<int> PuliEngine::forward_batch(const int* token_ids, int B, bool com
     int pos_base = pos_;
     HIP_CHECK(hipMemcpyAsync(d_token_, token_ids, (size_t)B * sizeof(int), hipMemcpyHostToDevice, stream_));
 
-    // Pass 21: Static HIP Graph fast path for B=2 speculative verify (0 launch overhead!)
-    if (B == 2 && use_graph_ && exec_verify_b2_ && compute_logits && logits_all && !capture_taps && !skip_argmax && !h2o_kv_) {
+    // Pass 21/22: Static HIP Graph fast path for B=2 speculative verify (also active on server temp>0!)
+    if (B == 2 && use_graph_ && exec_verify_b2_ && compute_logits && logits_all && !capture_taps && !h2o_kv_) {
         HIP_CHECK(hipMemcpyAsync(d_pos_, &pos_base, sizeof(int), hipMemcpyHostToDevice, stream_));
         HIP_CHECK(hipGraphLaunch(exec_verify_b2_, stream_));
         pos_ += 2;
+        if (skip_argmax) return {};
         std::vector<int> out(2);
         HIP_CHECK(hipMemcpyAsync(out.data(), d_argmax_, 2 * sizeof(int), hipMemcpyDeviceToHost, stream_));
         HIP_CHECK(hipStreamSynchronize(stream_));
@@ -1311,10 +1311,13 @@ bool PuliEngine::restore_prefix_slot(int slot_idx, size_t keep_len) {
         const int8_t* src = slot.kv_i8_host.data();
         const __half* ssc = slot.kv_sc_host.data();
         for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
-            size_t st_e = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
-            size_t cp_e = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::KV_DIM;
-            size_t st_s = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::NUM_KV;
-            size_t cp_s = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::NUM_KV;
+            size_t st_slots = (size_t)std::min(L, cache_cap_[i]);
+            // If sliding ring buffer wrapped (L > cache_cap_[i]), restore the full ring!
+            size_t cp_slots = (L > cache_cap_[i]) ? st_slots : (size_t)std::min(K, cache_cap_[i]);
+            size_t st_e = st_slots * PuliConfig::KV_DIM;
+            size_t cp_e = cp_slots * PuliConfig::KV_DIM;
+            size_t st_s = st_slots * PuliConfig::NUM_KV;
+            size_t cp_s = cp_slots * PuliConfig::NUM_KV;
             HIP_CHECK(hipMemcpyAsync(d_k_cache_i8_[i], src, cp_e * sizeof(int8_t), hipMemcpyHostToDevice, stream_)); src += st_e;
             HIP_CHECK(hipMemcpyAsync(d_v_cache_i8_[i], src, cp_e * sizeof(int8_t), hipMemcpyHostToDevice, stream_)); src += st_e;
             HIP_CHECK(hipMemcpyAsync(d_k_scale_[i],    ssc, cp_s * sizeof(__half), hipMemcpyHostToDevice, stream_)); ssc += st_s;
@@ -1323,8 +1326,10 @@ bool PuliEngine::restore_prefix_slot(int slot_idx, size_t keep_len) {
     } else {
         const __half* src = slot.kv_host.data();
         for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
-            size_t stored_elems = (size_t)std::min(L, cache_cap_[i]) * PuliConfig::KV_DIM;
-            size_t copy_elems   = (size_t)std::min(K, cache_cap_[i]) * PuliConfig::KV_DIM;
+            size_t st_slots = (size_t)std::min(L, cache_cap_[i]);
+            size_t cp_slots = (L > cache_cap_[i]) ? st_slots : (size_t)std::min(K, cache_cap_[i]);
+            size_t stored_elems = st_slots * PuliConfig::KV_DIM;
+            size_t copy_elems   = cp_slots * PuliConfig::KV_DIM;
             HIP_CHECK(hipMemcpyAsync(d_k_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
             src += stored_elems;
             HIP_CHECK(hipMemcpyAsync(d_v_cache_[i], src, copy_elems * sizeof(__half), hipMemcpyHostToDevice, stream_));
@@ -1338,19 +1343,19 @@ bool PuliEngine::restore_prefix_slot(int slot_idx, size_t keep_len) {
     return true;
 }
 
-// Pass 18: Graceful 32K Attention-Sink KV Compaction (keeps first 64 sink tokens + trailing window!)
+// Pass 18/22: Graceful 32K Attention-Sink KV Compaction (modulo-4096 invariant for sliding rings!)
 void PuliEngine::compact_kv_sink() {
     if (h2o_kv_ || max_ctx_ < 1024) return;
     constexpr int SINK = 64;
-    const int keep_tail = max_ctx_ - 512;
-    if (pos_ <= SINK + keep_tail) return;
-    const int src_start = pos_ - keep_tail;
-
-    // Shift GPU KV cache per layer in chunks (handles overlapping src/dst safely via temp chunking or non-overlapping?)
-    // Note: src_start - SINK >= 448 slots, wait: src_start..pos_ overlaps dst=SINK..SINK+keep_tail!
-    // Copy in non-overlapping chunks of size `step = src_start - SINK` forward so hipMemcpyDeviceToDevice never aliases!
-    const int step = src_start - SINK;
+    constexpr int RING = PuliConfig::SLIDING_WIN * 2; // 4096
+    // Drop a multiple of RING (4096) tokens when max_ctx_ > RING so sliding ring indices stay invariant!
+    const int drop = (max_ctx_ > RING) ? RING : 512;
+    if (pos_ <= SINK + drop) return;
+    const int keep_tail = pos_ - SINK - drop;
+    const int src_start = SINK + drop;
+    const int step = drop;
     for (int i = 0; i < PuliConfig::NUM_LAYERS; ++i) {
+        if (PuliConfig::is_sliding(i) && cache_cap_[i] == RING) continue; // modulo-4096 invariant!
         for (int off = 0; off < keep_tail; off += step) {
             int cnt = std::min(step, keep_tail - off);
             size_t dst_slot = (size_t)(SINK + off);
@@ -1430,7 +1435,7 @@ bool PuliEngine::save_disk_kv_cache() {
 
     const auto& slot = prefix_slots_[best];
     DiskKvHeader hdr{};
-    std::memcpy(hdr.magic, "PULIKV1\0", 8);
+    std::memcpy(hdr.magic, "PULIKV2\0", 8);
     hdr.int8_kv    = int8_kv_ ? 1u : 0u;
     hdr.max_ctx    = (uint32_t)max_ctx_;
     hdr.num_layers = (uint32_t)PuliConfig::NUM_LAYERS;
@@ -1469,7 +1474,7 @@ bool PuliEngine::load_disk_kv_cache() {
     auto t0 = std::chrono::steady_clock::now();
     DiskKvHeader hdr{};
     if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 ||
-        std::memcmp(hdr.magic, "PULIKV1\0", 8) != 0 ||
+        std::memcmp(hdr.magic, "PULIKV2\0", 8) != 0 ||
         hdr.int8_kv != (int8_kv_ ? 1u : 0u) ||
         hdr.num_layers != (uint32_t)PuliConfig::NUM_LAYERS ||
         hdr.num_tokens < 128 || (int)hdr.num_tokens > max_ctx_) {
@@ -1518,6 +1523,10 @@ GenerateStats PuliEngine::generate(
         size_t max_k = std::min(cached.size(), prompt_ids.size() - 1);
         size_t k = 0;
         while (k < max_k && cached[k] == prompt_ids[k]) k++;
+        // Pass 22: Sliding layers use 4096-slot ring (2048 window + 2048 rewind headroom).
+        // If cached wrapped past 4096 and we rewind deeper than 2048 tokens, sliding slots were overwritten.
+        constexpr size_t RING = (size_t)PuliConfig::SLIDING_WIN * 2;
+        if (cached.size() > RING && (cached.size() - k) > (size_t)PuliConfig::SLIDING_WIN) return 0;
         return k;
     };
 
