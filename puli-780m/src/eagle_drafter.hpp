@@ -68,8 +68,8 @@ public:
     // and the sampled token id `tok_full`, then propose `draft_len` tokens (1..8) in ~3 ms!
     std::vector<int> propose(const float* d_target_norm_h, int tok_full, int draft_len);
 
-    // Roll back draft KV cache to `saved_pos` after rejection
-    void rewind(int new_pos) { pos_ = (new_pos >= 0) ? new_pos : 0; }
+    // Roll back draft KV cache to `saved_pos` after rejection (never advance past valid written pos_)
+    void rewind(int new_pos) { pos_ = (new_pos < 0) ? 0 : ((new_pos > pos_) ? pos_ : new_pos); }
     int  pos() const { return pos_; }
 
     bool   is_loaded()  const { return loaded_; }
